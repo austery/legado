@@ -35,7 +35,7 @@ internal class CachedChapterSearch(private val owner: String,
         for (chapter in chapters) {
             currentCoroutineContext().ensureActive()
             val body = EngineHost.gate.withLock {
-                BookStorageProviders.get().getContent(snapshot.book, chapter)
+                BookStorageProviders.get().readChapterCache(snapshot.book, chapter).getOrNull()
             }
             examined++
             if (body.isNullOrEmpty()) continue
@@ -69,7 +69,7 @@ internal class CachedChapterSearch(private val owner: String,
         val chapter = current.chapters.singleOrNull {
             !it.isVolume && it.url == hit.chapterId && it.index == hit.chapterIndex
         } ?: throw StaleReading("Chapter changed. Search again.")
-        val body = BookStorageProviders.get().getContent(current.book, chapter)
+        val body = BookStorageProviders.get().readChapterCache(current.book, chapter).getOrNull()
         if (body == null || !matches(hit, body)) throw CacheUnavailable("Cached text changed or is missing. Search again.")
         return current
     }

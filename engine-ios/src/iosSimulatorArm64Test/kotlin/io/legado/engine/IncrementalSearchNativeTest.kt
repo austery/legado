@@ -28,7 +28,11 @@ import io.legado.app.data.AppDatabaseProviders
 import io.legado.app.data.NativeAppDatabaseProvider
 import io.legado.app.data.IosDatabaseDriver
 import io.legado.app.data.AppDatabaseProvider
+import io.legado.app.help.book.BookStorageProviders
+import io.legado.app.help.book.NativeBookStorage
 import kotlinx.serialization.json.JsonPrimitive
+import okio.FileSystem
+import okio.IOException
 import platform.Foundation.NSUUID
 import platform.Foundation.NSTemporaryDirectory
 import platform.Foundation.NSProcessInfo
@@ -42,6 +46,7 @@ import platform.Foundation.runUntilDate
 import platform.Foundation.dateWithTimeIntervalSinceNow
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.test.assertFalse
@@ -399,6 +404,36 @@ class IncrementalSearchNativeTest {
                 fixture.engine.saveReadingPosition(assertNotNull(reopened.reading).token, 1L, 0, it)
             } as? ReadingSaved)
             assertEquals(0, mark(), "A position saved after the check clears the mark")
+        }
+    }
+
+    @Test
+    fun directoryAtChapterCachePathIsUnavailableOffline() = withFixture("fast") { fixture ->
+        val engine = fixture.engine
+        val source = fixture.base + "/fast"
+        val book = assertNotNull(awaitReply { engine.search(source, "work", 1, it) } as? SearchReply).books.single()
+        assertNotNull(awaitReply { engine.loadBook(source, book.id, it) } as? BookReply)
+        assertNotNull(awaitReply { engine.loadToc(source, book.id, it) } as? TocReply)
+        assertNotNull(awaitReply { engine.addToShelf(source, book.id, it) } as? ShelfEntryReply)
+        val entry = runBlocking { AppDatabaseProviders.get().appDb.nativeShelfDao.openBook(source, book.id) }
+        val chapter = entry.chapters.first { !it.isVolume }
+        val fs = FileSystem.SYSTEM
+        val root = FileSystem.SYSTEM_TEMPORARY_DIRECTORY / ("native-chapter-cache-" + NSUUID().UUIDString)
+        val previousStorage = BookStorageProviders.get()
+        val storage = NativeBookStorage(root.toString())
+        val path = root / storage.getFolderName(entry.book) / chapter.getFileName()
+        try {
+            fs.createDirectories(path)
+            assertFailsWith<IOException> { storage.getContent(entry.book, chapter) }
+            BookStorageProviders.register(storage)
+            val reply = awaitReply { engine.offlineStatus(source, book.id, it) }
+            val status = assertNotNull(reply as? OfflineStatus, (reply as? EngineFailure)?.message)
+            assertEquals(OfflineAvailability.UNAVAILABLE, status.chapters.single { it.chapterId == chapter.url }.availability)
+            val opened = awaitReply { engine.loadChapter(source, book.id, chapter.url, true, it) }
+            assertEquals(EngineErrorCode.CACHE_UNAVAILABLE, assertNotNull(opened as? EngineFailure).code)
+        } finally {
+            BookStorageProviders.register(previousStorage)
+            fs.deleteRecursively(root)
         }
     }
 
