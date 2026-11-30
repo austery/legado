@@ -13,7 +13,6 @@ import io.legado.app.utils.File
 import io.legado.app.utils.IosSecurityScopeLease
 import io.legado.app.utils.IosSecurityScopedStorage
 import io.legado.app.utils.InputStream
-// FORK-PATCH(B70): The iOS PDF cache reader needs the native File.inputStream extension.
 import io.legado.app.utils.inputStream
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized

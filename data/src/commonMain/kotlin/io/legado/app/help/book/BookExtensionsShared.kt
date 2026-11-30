@@ -13,8 +13,12 @@ import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookChapter
 import io.legado.app.exception.LocalBookSourceFileDeleteException
 import io.legado.app.help.RuleBigDataProviders
+import io.legado.app.help.AppWebDavShared
 import io.legado.app.help.config.AppConfigProviders
 import io.legado.app.help.coroutine.IoDispatcher
+import io.legado.app.lib.webdav.Authorization
+import io.legado.app.lib.webdav.WebDav
+import io.legado.app.model.analyzeRule.CustomUrl
 import io.legado.app.model.fileBook.FileBook
 import io.legado.app.model.script.JsEngines
 import io.legado.app.model.script.buildScriptBindings
@@ -23,6 +27,8 @@ import io.legado.app.utils.encodeStringMap
 import io.legado.app.utils.normalizeFileName
 import io.legado.app.utils.postEvent
 import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlin.math.min
 
@@ -56,6 +62,10 @@ val BaseBook.isVideo: Boolean
 val BaseBook.isAudio: Boolean
     get() = isType(BookType.audio)
 
+/** 媒体书: 内容类型是音频或视频 (在线或本地均可)。 */
+val BaseBook.isMediaBook: Boolean
+    get() = isAudio || isVideo
+
 val BaseBook.isImage: Boolean
     get() = isType(BookType.image)
 
@@ -82,6 +92,38 @@ val BaseBook.isLocal: Boolean
         return isType(BookType.local)
     }
 
+/**
+ * 目录书: 源文件是一整个目录 (每一集是目录里的文件), 目录本身绝不随下架删除。
+ */
+val BaseBook.isMediaDirBook: Boolean
+    get() = isType(BookType.mediaDir)
+
+/**
+ * 远端引用书: bookUrl 是 webDav:: 引用或 http(s) 地址, 源文件不在本机。
+ * 移出书架只删记录, 不发远端删除。
+ */
+val BaseBook.isRemoteRefBook: Boolean
+    get() = bookUrl.startsWith(BookType.webDavTag) || bookUrl.startsWith("http")
+
+/**
+ * 书架移出/删除时是否允许删本地源文件 (四端共用的唯一资格判据)。
+ *
+ * 媒体/漫画目录书的 bookUrl 是整个目录的引用, 远端引用书 (webDav:: 引用或 http 地址)
+ * 的源文件不在本机: 只能删记录与应用缓存/封面, 绝不删除目录或远端条目。
+ * 已下载到本机的 WebDav 副本 bookUrl 已是本地引用, 按用户勾选可删; origin 不参与判据。
+ */
+fun BaseBook.canDeleteLocalSourceFile(): Boolean =
+    isLocal && !isRemoteRefBook && !isMediaDirBook
+
+/**
+ * 源文件在 WebDav 远端的视频书 (不落本地文件, 一集就是远端那个文件)。
+ *
+ * 这类书不能当“本地文件”处理: 刷新不拉文件、详情页不下载。
+ * 移出书架是否可删源文件不看本标记, 按 bookUrl 资格判据 ([canDeleteLocalSourceFile])。
+ */
+val BaseBook.isRemoteVideo: Boolean
+    get() = isVideo && origin.startsWith(BookType.webDavTag)
+
 val BaseBook.isLocalTxt: Boolean
     get() = isLocal && originName.endsWith(".txt", true)
 
@@ -99,7 +141,9 @@ val BaseBook.archiveName: String
         if (!isArchive) throw io.legado.app.exception.NoStackTraceException("Book is not deCompressed from archive")
         // local_book::archive.rar
         // webDav::https://...../archive.rar
-        return origin.substringAfter("::").substringAfterLast("/")
+        // 自定义服务器时来源串末尾还带 ,{"serverID":N} 属性尾巴: 不剔掉算出的包名与磁盘文件名
+        // 不符, 本地副本永远找不到 (与 BookDao.getBookByFile 的判据同一套剔除规则)
+        return CustomUrl(origin.substringAfter("::")).getUrl().substringAfterLast("/")
     }
 
 fun BaseBook.getRemoteUrl(): String? {
@@ -107,6 +151,36 @@ fun BaseBook.getRemoteUrl(): String? {
         return origin.substring(BookType.webDavTag.length)
     }
     return null
+}
+
+/**
+ * WebDav 书/文件引用 → 可交给播放器的 http 直链 + 认证头。
+ *
+ * 视频书不落本地文件: 章节地址就是 WebDav 引用 (`webDav::` + 路径 + serverID 属性),
+ * 播放前需在这里换成播放器能直连的地址与凭据。凭据按引用里的 serverID 现场取
+ * (默认坚果云没有 serverID), 不写进书籍记录。
+ *
+ * @return 直链 + 请求头; 非 WebDav 引用、服务器已不存在或未配置凭据时为 null
+ */
+suspend fun resolveWebDavPlayable(originUrl: String): Pair<String, Map<String, String>>? {
+    if (!originUrl.startsWith(BookType.webDavTag)) return null
+    val path = originUrl.substring(BookType.webDavTag.length)
+    val serverId = (CustomUrl(path).getAttr()["serverID"] as? Number)?.toLong()
+    val authorization = if (serverId != null) {
+        withContext(IoDispatcher) {
+            AppDbProviders.get().serverDao.get(serverId)?.getWebDavConfig()
+        }?.let { Authorization(it) }
+    } else {
+        // 默认服务器: 进程级缓存可能因启动那次认证失败而为空, 按需补一次
+        // (与 exportWebDav / syncBookProgressOnStartup 同一写法: 取消要重抛, 不得吞掉)
+        if (AppWebDavShared.authorization == null) {
+            runCatching { AppWebDavShared.upConfig() }
+            currentCoroutineContext().ensureActive()
+        }
+        AppWebDavShared.authorization
+    } ?: return null
+    val httpUrl = WebDav(path, authorization).httpUrl ?: return null
+    return httpUrl to mapOf(authorization.name to authorization.data)
 }
 
 fun BaseBook.setType(vararg types: Int) {
@@ -199,8 +273,11 @@ suspend fun Book.toggleBookshelfCore(
         appDb.bookDao.delete(this)
         null
     } else {
+        // 冲突判定必须早于任何状态/进度/写库副作用 (对齐原版 addToBookshelf 的顺序, 无事务)
+        requireNoConflictingShelfBook()
         if (order == 0) order = appDb.bookDao.minOrder() - 1
-        appDb.bookDao.getBook(name, author)?.let {
+        // 仅当 (name, author) 命中不同 bookUrl 时合并其进度, 避免同一资源自我复制
+        appDb.bookDao.getBook(name, author)?.takeIf { it.bookUrl != bookUrl }?.let {
             durChapterIndex = it.durChapterIndex
             durChapterPos = it.durChapterPos
             durChapterTitle = it.durChapterTitle
@@ -217,13 +294,31 @@ suspend fun Book.toggleBookshelfCore(
 }
 
 /**
+ * Reject a remote WebDAV video when another book URL has the same name and author.
+ */
+@Throws(
+    io.legado.app.exception.NoStackTraceException::class,
+    CancellationException::class,
+)
+suspend fun Book.requireNoConflictingShelfBook() {
+    if (!isRemoteVideo) return
+    // FORK-PATCH(book-identity): Check all exact matches, including blank authors.
+    if (!AppDbProviders.get().bookDao.hasConflictingBook(name, author, bookUrl)) return
+    throw io.legado.app.exception.NoStackTraceException(
+        "书架已有同名同作者的另一来源视频, 不能同时上架"
+    )
+}
+
+/**
  * 静默删除书籍核心 (四端共用): 删章节 + 删书 + 标记 notShelf, 本地书按需删源文件。
  *
  * 对照 app 端 [io.legado.app.base.BaseReadViewModel.delBook] 与 `Book.delete()`: 不弹确认框,
  * 供未入架临时书清理 (目录页返回未选章节) 与确认后的下架共用。
- * 平台缓存清理 (正文/封面) 由各端在此之后自行处理。
+ * 应用缓存/封面由统一删除入口一并清理, 源文件按需删除。
  *
  * 本地书源文件删不掉时抛 [LocalBookSourceFileDeleteException], 供调用方如实提示。
+ * 是否删源文件按 [canDeleteLocalSourceFile] 与勾选判定: 远端 bookUrl 只清应用缓存/封面,
+ * 不发远端删除; 本地 bookUrl (含已下载的 WebDav 副本) 尊重用户勾选。
  */
 suspend fun Book.delBookCore(deleteOriginal: Boolean = false) {
     toggleBookshelfCore(inBookshelf = true)
@@ -233,7 +328,7 @@ suspend fun Book.delBookCore(deleteOriginal: Boolean = false) {
     // 库里的记录已删: 路径记忆只关缓存, 不碰文件 (与书架删除同一口径)
     LocalBookLocators.get().removeLocalPathCache(this)
     try {
-        FileBook.deleteBook(this, deleteOriginal)
+        FileBook.deleteBook(this, deleteOriginal && canDeleteLocalSourceFile())
     } catch (e: CancellationException) {
         throw e
     } catch (e: Throwable) {
@@ -320,6 +415,29 @@ fun Book.updateTo(newBook: Book): Book {
     newBook.variableMap.putAll(variableMap)
     newBook.variable = encodeStringMap(newBook.variableMap)
     return newBook
+}
+
+/** 用另一份书籍实体的最新进度覆盖当前进度字段, 供整行写入前合并 DB 当前值。 */
+fun Book.copyProgressFrom(other: Book) {
+    durChapterIndex = other.durChapterIndex
+    durChapterPos = other.durChapterPos
+    durChapterTitle = other.durChapterTitle
+    durChapterTime = other.durChapterTime
+    lastCheckCount = other.lastCheckCount
+}
+
+/**
+ * 目录事务提交后发布已提交的 index/title; 若共享 Book 的章内位置在事务期间已前进,
+ * 保留它自己的较新 pos/time, 不用事务开始时的 candidate 覆盖。
+ */
+fun Book.copyTocProgressFrom(other: Book, preservePosition: Boolean) {
+    durChapterIndex = other.durChapterIndex
+    durChapterTitle = other.durChapterTitle
+    lastCheckCount = other.lastCheckCount
+    if (!preservePosition) {
+        durChapterPos = other.durChapterPos
+        durChapterTime = other.durChapterTime
+    }
 }
 
 /**

@@ -23,11 +23,13 @@ import io.legado.app.help.image.NativeBitmapProvider
 import io.legado.app.help.image.OhosImageOps
 import io.legado.app.help.image.registerOhosBookImageLoader
 import io.legado.app.help.http.registerDefaultOhosCookieStoreProvider
+import io.legado.app.help.http.registerOhosNativeChallengeSolver
 import io.legado.app.help.http.registerOhosBackstageWebView
 import io.legado.app.help.http.registerNativeHttpProvider
 import io.legado.app.help.http.registerSharedCookieJarBridge
 import io.legado.app.help.image.registerReaderImageResolver
 import io.legado.app.help.media.registerOhosMediaNotificationController
+import io.legado.app.ui.book.audio.OhosAudioLyricOverlayHost
 import io.legado.app.help.notification.registerOhosNotificationProgress
 import io.legado.app.help.registerNativeDirectLinkUploadProviders
 import io.legado.app.help.registerNativeExploreKindsCacheProvider
@@ -270,6 +272,10 @@ fun registerOhosProviders() {
     // 须在任何 webView 规则解析之前)
     registerOhosBackstageWebView()
 
+    // 6.3.5 CF 挑战求解通道 (复用 webView 桥, action="solveChallenge"; 与后台 WebView 同一
+    // 隐藏 Web 组件队列互斥串行; 桥未就绪时 isAvailable false, 挑战响应交回调用方)
+    registerOhosNativeChallengeSolver()
+
     // 6.5 BitmapProvider (CbzFile/EpubFile 封面提取用, 委托 OhosImageOps 的 PixelMap 解码/编码)
     // 必须在任何封面提取调用之前 (BitmapProviders 未注册时 get() 抛 IllegalStateException)
     BitmapProviders.register(NativeBitmapProvider(OhosImageOps))
@@ -350,6 +356,8 @@ fun registerOhosProviders() {
     registerOhosAudioPlayCommanders()
     // 系统媒体控制 (AVSession / 播控中心 / 锁屏控制卡片)
     registerOhosMediaNotificationController()
+    // 歌词组件能力查询与系统桌面歌词下发; 不支持时入口由 capability 隐藏
+    OhosAudioLyricOverlayHost.attach()
     // 换源平台 provider (commonMain ChangeBookSourceViewModelShared 调用, 须在 WebBookProviders 之后)
     registerNativeChangeBookSourcePlatform()
     // 书架管理平台 provider (commonMain BookshelfManageViewModelShared 调用, 须在 WebBookProviders 之后)

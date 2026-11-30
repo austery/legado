@@ -5,9 +5,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookChapter
 import io.legado.app.data.entities.Bookmark
+import io.legado.app.data.entities.BookSource
 import io.legado.app.data.entities.VideoResolution
 import io.legado.app.help.book.ContentProcessorProviders
 import io.legado.app.help.book.isNotShelf
@@ -16,15 +18,18 @@ import io.legado.app.help.showSourceLogin
 import io.legado.app.help.toast.Toasters
 import io.legado.app.model.ReadTimeRecorder
 import io.legado.app.model.chapter.ChapterLoadState
-import io.legado.app.ui.root.BookRef
+import io.legado.app.model.chapter.ChapterProgressSnapshot
 import io.legado.app.ui.root.ImportStageOwner
 import io.legado.app.ui.root.PlatformCapabilityProviders
 import io.legado.app.ui.root.ScreenModel
 import io.legado.app.ui.root.VideoPlayTarget
 import io.legado.app.ui.root.asBook
+import io.legado.app.ui.root.toRouteRef
+import io.legado.app.ui.root.originKey
 import io.legado.app.ui.root.screenModelScope
 import io.legado.app.utils.systemCurrentTimeMillis
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -36,7 +41,7 @@ import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
+import androidx.compose.runtime.withFrameNanos
 import kotlin.concurrent.Volatile
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -109,12 +114,6 @@ data class PlaybackSnapshot(
  */
 /** 位移残留容差 (归一化位移): 极轻的捏合会因锚点公式留下远小于它的位移 */
 private const val PanDefaultEpsilon = 0.005f
-
-/**
- * 小窗请求期的兜底时长: 系统进入小窗的过渡在数百毫秒内完成, 平台迟迟不回送结果就按"没进去"
- * 收尾 —— 请求期不结束页面会一直停在纯画面渲染, 用户连唤出控制栏的入口都没有。
- */
-private const val PipRequestTimeoutMs = 2000L
 
 data class VideoZoom(
     val scale: Float = 1f,
@@ -258,7 +257,14 @@ interface VideoPlayPlatformProvider {
     fun rememberSystemFullScreen(): Boolean? = null
 
     /**
-     * 请求进入系统画中画（控制栏画中画钮，手动入口；退出永远由用户在系统小窗上操作）。
+     * 平台是否有系统小窗参与面: false = 平台无小窗机制 (桌面), 小窗打开意图按普通播放归一,
+     * 自动入口整体忽略; true = 参与自动小窗, 无能力 (Android<26/设备不支持) 与系统拒绝
+     * 均真实发起请求并按各端既有错误反馈, 不静默跳过。
+     */
+    val participatesInPictureInPicture: Boolean get() = false
+
+    /**
+     * 请求进入系统画中画（手动钮与 openVideoPlayer 小窗意图共用同一入口；退出永远由用户在系统小窗上操作）。
      * [controller] 供平台取当前媒体宽高比（Android 需显式声明宽高比，iOS/鸿蒙系统自动适配）。
      * 平台不支持（桌面）或系统版本不支持（Android API<26）时走默认空实现 —— 按钮显隐由
      * [rememberIsInPictureInPicture] 是否返回 null 决定，正常走不到这里。
@@ -279,9 +285,27 @@ interface VideoPlayPlatformProvider {
      * - null = 该端不支持画中画（控制栏不渲染画中画钮）
      * - true/false = 当前是否处于系统画中画窗口：共享层据此只渲染纯画面，隐藏手势/控制栏等一切覆盖层
      * （与 [rememberSystemFullScreen] 同一模式：平台真实态，页面不自存副本）。
+     * [controller] 供多页并存端按面归属判定（在窗 native 所对应的逻辑面才算本面在窗）;
+     * 端整体单窗口态（Android Activity 态 / OHOS 单例结构）忽略该参数。
      */
     @Composable
-    fun rememberIsInPictureInPicture(): Boolean? = null
+    fun rememberIsInPictureInPicture(controller: VideoPlayerController? = null): Boolean? = null
+
+    /**
+     * 实际当前视频绑定 (多页并存端的画中画可控性/参数/源矩形归属): 调用方以已有 live 栈顶
+     * guard 交入实际当前视频, 账目寿命由平台侧退出/释放管理; 无多页归属需求的端默认无动作。
+     */
+    fun bindCurrentVideo(controller: VideoPlayerController?) {}
+
+    /**
+     * 平台「系统真实可起小窗」就绪态（可选）。
+     * - null = 本端没有平台级就绪观察 (自动入口按媒体就绪判据, 系统可起性由请求时门禁判定)
+     * - true/false = 系统当前能否受理进入请求, 以平台事实为准 (iOS KVO pictureInPicturePossible /
+     *   鸿蒙画中画 surface 前提), 不以装载/画面比例推断; [controller] 供多页并存端读取所属渲染面状态,
+     *   多页压栈各自持有, 不取另页
+     */
+    @Composable
+    fun rememberPictureInPictureStartable(controller: VideoPlayerController?): Boolean? = null
 
     /**
      * 该平台是否有可用的"系统返回"通道 (返回键 / 滑动返回 / 桌面 ESC 统一返回链),
@@ -350,6 +374,67 @@ class VideoPlayScreenModel : ScreenModel {
     val pipEntering: StateFlow<Boolean> = _pipEntering.asStateFlow()
 
     /**
+     * 当前待发的自动小窗目标 (openVideoPlayer isFloat=true / 同址重开投递; null = 无待发)。
+     *
+     * 只记目标本身: 消费即清空, 一个目标只触发一次进入序列; 换目标/页面销毁由取消入口作废。
+     */
+    var autoPipRequestTarget: VideoPlayTarget? by mutableStateOf(null)
+        private set
+
+    /** 武装一次自动小窗意图 (true): 换成当前目标 (取代尚未执行的旧意图)。 */
+    fun armAutoPictureInPicture(target: VideoPlayTarget) {
+        autoPipRequestTarget = target
+    }
+
+    /** 取消尚未执行的自动意图 (false): 不退出已在系统小窗的内容。 */
+    fun cancelAutoPictureInPicture() {
+        autoPipRequestTarget = null
+    }
+
+    /**
+     * 目标交接: 只作废指向旧内容的待发意图。
+     * 同一份内容的不同路由快照 (dur 字段可能不同) 不算换目标, 按内容身份比对。
+     */
+    private fun prunePendingAutoPip(nextIdentity: ContentIdentity) {
+        val pendingTarget = autoPipRequestTarget ?: return
+        if (!identityOf(pendingTarget).sameContent(nextIdentity)) {
+            autoPipRequestTarget = null
+        }
+    }
+
+    /**
+     * 消费一次待发请求; false = 无待发或前提不成立。
+     *
+     * 归属按冻结内容身份比对 (同一份内容的不同路由快照不算换目标)。
+     * 已在系统小窗里时请求已达成, 不再看媒体就绪 (也不会再发起一次进入);
+     * 未在窗时保留就绪前提 —— B 的请求不得靠 A 的 ready 提前发起。
+     */
+    fun consumeAutoPictureInPictureRequest(inPictureInPicture: Boolean): Boolean {
+        if (autoPipRequestTarget == null) return false
+        if (!isAutoPipRequestOwnedByAccepted()) return false
+        if (!inPictureInPicture && !isAcceptedMediaReady()) return false
+        autoPipRequestTarget = null
+        return true
+    }
+
+    /** 待发小窗请求是否归属当前已接纳的内容 (按冻结内容身份, 不看路由快照其它字段)。 */
+    fun isAutoPipRequestOwnedByAccepted(): Boolean {
+        val target = autoPipRequestTarget ?: return false
+        val accepted = acceptedTarget ?: return false
+        return identityOf(target).sameContent(identityOf(accepted))
+    }
+
+    /** 待发小窗请求的发起前提: 本代媒体输入已发布且当前媒体已就绪。 */
+    fun isAcceptedMediaReady(): Boolean {
+        if (!shared.hasCurrentInput) return false
+        val playing = controller?.playback?.value ?: return false
+        return !playing.idle && !playing.isBuffering
+    }
+
+    /** 本页小窗进入序列 (实际 Job 身份, 完成含未启动取消时清理渲染态)。 */
+    private var pipEnterJob: Job? = null
+
+    /**
      * 本次小窗请求的结算信号 (平台回传结果时完成); null = 没有请求在飞。
      * 请求从主线程发起、结算判定在自管 scope 上, 跨线程读写故加 @Volatile。
      */
@@ -412,13 +497,20 @@ class VideoPlayScreenModel : ScreenModel {
         ) { index, size, loadState ->
             // 返回增量合并函数交给 update{} 原子完成: scope 是线程池, 本收集器与下面的
             // 分辨率收集器、UI 线程直写并发操作同一个 _state, 非原子读改写会整字段丢更新
-            val chapters = shared.chapters
+            // 共享回显只合入属于当前内容代的值 (旧代 book/目录不得抢回 B 的标题/目录)
+            val published = shared.isCurrentContentPublished
+            val chapters = if (published) shared.chapters else emptyList()
+            // 装载对账后以库里那本为准刷新书名/在架态 (路由快照的 type 位不可信);
+            // null (已清空/尚未装载) 时保留调用方已发布的值
+            val loaded = if (published) shared.curBook else null
             val merge: (VideoPlayUiState) -> VideoPlayUiState = { cur ->
                 cur.copy(
                     curChapterIndex = index,
                     chapterSize = size,
                     loadState = loadState,
                     chapters = chapters,
+                    bookName = loaded?.name ?: cur.bookName,
+                    inShelf = loaded?.let { !it.isNotShelf } ?: cur.inShelf,
                 )
             }
             merge
@@ -463,54 +555,193 @@ class VideoPlayScreenModel : ScreenModel {
         }
     }
 
+    /** 已接纳内容身份 (换内容判定用; 只由路由目标拍下, 不读 Book 可变字段反推)。 */
+    private data class ContentIdentity(
+        val isBook: Boolean,
+        val bookUrl: String = "",
+        val bookOrigin: String = "",
+        val mediaUrl: String = "",
+        val headers: Map<String, String> = emptyMap(),
+        val mime: String? = null,
+    ) {
+        /** 同一份内容: 书按 书址+来源; 直投按 地址+请求头+mime (标题只影响显示)。 */
+        fun sameContent(other: ContentIdentity): Boolean =
+            if (isBook) {
+                other.isBook && bookUrl == other.bookUrl && bookOrigin == other.bookOrigin
+            } else {
+                !other.isBook && mediaUrl == other.mediaUrl &&
+                    headers == other.headers && mime == other.mime
+            }
+    }
+
+    private fun identityOf(target: VideoPlayTarget): ContentIdentity = when (target) {
+        is VideoPlayTarget.Direct -> ContentIdentity(
+            isBook = false,
+            mediaUrl = target.url,
+            headers = target.headers,
+            mime = target.mime,
+        )
+        is VideoPlayTarget.FromBook -> ContentIdentity(
+            isBook = true,
+            bookUrl = target.book.bookUrl,
+            bookOrigin = target.book.originKey,
+        )
+    }
+
+    /** 已接纳的目标 (SPI 小窗意图归属与 Route 消费判定的唯一依据)。 */
+    var acceptedTarget: VideoPlayTarget? by mutableStateOf(null)
+        private set
+
+    private var acceptedIdentity: ContentIdentity? = null
+
+    /** 接纳目标的书是否来自搜索/发现列表 (重试装载用同一来源对账口径)。 */
+    private var acceptedIsSearchBook = false
+
+    /** 已接纳的定位 (同书后到的定位比对用)。 */
+    private var acceptedLocate: ChapterLocate? = null
+
+    /** 同书初始化期间后到的定位: 由这次初始化在目录就绪后取最新值应用。 */
+    private var pendingLocate: ChapterLocate? = null
+
+    /**
+     * 页内换源接纳入口 (Route CHANGE_SOURCE 专用): 冻结新源身份并按外部章节装载。
+     *
+     * 不走路由接纳去重, 不重拉目录; 播放/定位规则与既有任务交接都由共享装载承担。
+     */
+    fun onSourceChanged(book: Book, source: BookSource, chapters: List<BookChapter>) {
+        val target = VideoPlayTarget.FromBook(book.toRouteRef())
+        val identity = identityOf(target)
+        acceptedIdentity = identity
+        acceptedTarget = target
+        acceptedIsSearchBook = false
+        acceptedLocate = null
+        pendingLocate = null
+        prunePendingAutoPip(identity)
+        shared.initWithExternalChapters(book, source, chapters, book.durChapterIndex)
+    }
+
+    /**
+     * 路由目标接纳入口 (Route 唯一入口)。
+     *
+     * 分类: 同一本内容且无新定位只更新显示; 同书新章/位置走轻量定位 (初始化中则等它目录就绪后
+     * 应用最新一次); 另一书/来源变化、直投↔书、直投地址或请求头或 mime 变化走完整交接。
+     */
+    fun acceptRouteTarget(
+        target: VideoPlayTarget,
+        chapterIndex: Int?,
+        chapterPos: Int?,
+        isSearchBook: Boolean,
+    ) {
+        val identity = identityOf(target)
+        val locate = chapterIndex?.takeIf { it >= 0 }?.let { ChapterLocate(it, chapterPos ?: 0) }
+        val previous = acceptedIdentity
+        if (previous == null || !previous.sameContent(identity)) {
+            fullAccept(target, identity, locate, isSearchBook)
+            return
+        }
+        // 同一份内容: 标题变化只更新显示
+        acceptedTarget = target
+        if (target is VideoPlayTarget.Direct) {
+            shared.updateDirectTitleOnly(target)
+            return
+        }
+        if (locate == null || locate == acceptedLocate) return
+        acceptedLocate = locate
+        if (shared.isInitializing) {
+            pendingLocate = locate
+        } else {
+            shared.locateChapter(locate)
+        }
+    }
+
+    private fun fullAccept(
+        target: VideoPlayTarget,
+        identity: ContentIdentity,
+        locate: ChapterLocate?,
+        isSearchBook: Boolean,
+    ) {
+        acceptedIdentity = identity
+        acceptedTarget = target
+        acceptedLocate = locate
+        acceptedIsSearchBook = isSearchBook
+        // 首次定位也走"目录就绪后取最新一次"：装载对账后才知道章节列表与在架书对象，
+        // 先写会写在被丢弃的瘦身副本上
+        pendingLocate = locate
+        // 只作废属于旧目标的待发小窗意图 (SPI 已交入、归新目标的新 token 保留)
+        prunePendingAutoPip(identity)
+        // ① 旧内容仍生效时捕获它的进度 (直投不存)
+        val outgoingSnapshot = captureOutgoingProgress()
+        // ②③④⑤ 同步先作废旧内容 (旧任务之后不再有发布权); 旧进度落库、旧任务退休完成后才在主线程
+        // 卸旧媒体并发布 B 的加载态 (不在初进接纳时立即 stop)
+        shared.acceptTarget(
+            target = target,
+            isSearchBook = isSearchBook,
+            locateProvider = { pendingLocate.also { pendingLocate = null } },
+            outgoingSnapshot = outgoingSnapshot,
+            onAccepted = {
+                // 卸载旧媒体 (控制器保留, 平台按新源重新装载)
+                controller?.stop()
+                // 旧书计时只结束本类型 (FromBook→Direct/失败 B 不再继续计 A)
+                ReadTimeRecorder.end(ReadTimeRecorder.Source.VIDEO)
+                // 只发布新目标的加载态, 清 A 的业务态 (章节/清晰度/书签/错误)
+                val displayName = when (target) {
+                    is VideoPlayTarget.Direct -> target.displayTitle.orEmpty()
+                    is VideoPlayTarget.FromBook -> target.book.asBook().name
+                }
+                _state.update { current ->
+                    current.copy(
+                        bookName = displayName,
+                        inShelf = false,
+                        isDirect = target is VideoPlayTarget.Direct,
+                        chapters = emptyList(),
+                        displayTitles = emptyList(),
+                        resolutions = emptyList(),
+                        currentResolutionIndex = 0,
+                        hasMultiResolution = false,
+                        pendingBookmark = null,
+                        loadState = ChapterLoadState.Loading,
+                        curChapterIndex = 0,
+                        chapterSize = 0,
+                    )
+                }
+            },
+        )
+    }
+
+    /**
+     * 旧内容进度快照: 视频位置/时长从控制器真读, 片尾按 -1 编码停章末。
+     *
+     * 无书 (直投) 不保存; 媒体已卸载且位置为 0 时也不保存 (避免把看了一半的位置抹成 0)。
+     */
+    private fun captureOutgoingProgress(): ChapterProgressSnapshot? {
+        val c = controller ?: return null
+        val pos = c.positionMs
+        val dur = c.durationMs
+        if (pos <= 0L && c.playback.value.idle) return null
+        val atEnd = dur > 0 && pos > dur - 1000L
+        return shared.progressSnapshot(bypassSelection = true) { ticket ->
+            if (shared.isProgressDetached) return@progressSnapshot null
+            val book = shared.curBook ?: return@progressSnapshot null
+            val chapterUrl = shared.activeChapterUrl ?: return@progressSnapshot null
+            val index = shared.curChapterIndex.value
+            val chapter = shared.chapters.firstOrNull { it.url == chapterUrl }
+                ?: return@progressSnapshot null
+            if (chapter.index != index) return@progressSnapshot null
+            if (shared.videoUrl.value == null) return@progressSnapshot null
+            ChapterProgressSnapshot(
+                book = book,
+                durChapterIndex = index,
+                durChapterPos = (if (atEnd) -1L else pos).toInt(),
+                chapter = chapter,
+                chapterUrl = chapterUrl,
+                stillCurrent = { !shared.isProgressDetached },
+                writeTicket = ticket,
+            )
+        }
+    }
+
     fun dispatch(event: VideoPlayUiEvent) {
         when (event) {
-            is VideoPlayUiEvent.ShowBook -> {
-                // 初始化书籍名 + 章节列表 + 书架态 (对照 Activity viewModel.initData +
-                // chapterListData.observe + BaseReadViewModel.upBook 的 inBookshelf = !book.isNotShelf)
-                // 上一版 ShowBook 只写 bookName、从不初始化 inShelf → 从书架进页星恒空心,
-                // 下一次点击又拿陈旧 false 当“不在架”去上架 (空点一下)
-                val snapshot = event.book.asBook()
-                _state.update {
-                    it.copy(
-                        bookName = snapshot.name,
-                        inShelf = !snapshot.isNotShelf,
-                        isDirect = false,
-                    )
-                }
-                scope.launch {
-                    // 章节定位 (书签/目录回传) 交给 initData 在装载对账之后施加 ——
-                    // 先写会写在被对账丢弃的瘦身副本上。persistProgress=false: 首次装载
-                    // 不得回写进度 (会把 just 取到的 durChapterPos 归零), 与原版 initData 一致
-                    shared.initData(
-                        book = snapshot,
-                        chapterIndexOverride = event.chapterIndex ?: -1,
-                        chapterPosOverride = event.chapterPos ?: 0,
-                        persistProgress = false,
-                        isSearchBook = event.book is BookRef.Search,
-                    )
-                    // 装载对账后以库里那本为准刷新书名/在架态 (路由快照的 type 位不可信:
-                    // 首页展示项进来的未入架书没有 notShelf 标)
-                    shared.curBook?.let { loaded ->
-                        _state.update {
-                            it.copy(bookName = loaded.name, inShelf = !loaded.isNotShelf)
-                        }
-                    }
-                }
-            }
-
-            // 外部直投 (不携书): 跳过书/书源/章节装载链, 直接把地址喂给播放器
-            is VideoPlayUiEvent.PlayDirect -> {
-                _state.update {
-                    it.copy(
-                        bookName = event.target.displayTitle,
-                        inShelf = false,
-                        isDirect = true,
-                    )
-                }
-                shared.playDirect(event.target)
-            }
-
             // 播放器错误归一到 shared VM 的 loadState (单一状态源): 上一版直接写 _state.loadState,
             // 而 combine 每次发射都用 shared.loadState 覆盖回去 → 错误占位要么被无声抹掉
             // (黑屏无重试钮), 要么挂在已恢复的画面上不走
@@ -609,31 +840,64 @@ class VideoPlayScreenModel : ScreenModel {
     fun onSeekForward() = controller?.seekForward() ?: Unit
 
     /**
-     * 进入系统画中画（控制栏画中画钮）：平台能力，委托 [VideoPlayPlatformProvider.enterPictureInPicture]。
-     *
-     * 小窗是等比缩小的“整窗画面”: 放大裁剪的画面进去会变成局部特写, 所以进小窗先回默认视图;
-     * 退出小窗不做任何恢复 —— 一次进出只有这一个缩放动作。
+     * 进入系统画中画的统一动作 (手动钮与自动入口共用): 先按小窗语义渲染, 等两帧落版后
+     * 向系统发起请求。序列挂在调用方组合 scope 上, 页面失去组合/宿主即随协程取消;
+     * [canRequest] 在发起前复核 (两帧窗口内失去栈顶等前提变化时不再发起)。
+     * 请求在飞时重复调用直接忽略 (一次只有一个序列)。
      */
-    fun onEnterPictureInPicture() {
+    fun enterPictureInPicture(scope: CoroutineScope, canRequest: () -> Boolean = { true }) {
+        if (_pipEntering.value) return
         onResetZoom()
         _pipEntering.value = true
+        // 固化本次渲染资产: rebindHost 换控制器后旧两帧准备不得转给新播放器
+        val currentPlatform = platform
+        val currentController = controller
+        val sequence = scope.launch {
+            withFrameNanos { }
+            withFrameNanos { }
+            // 发起前复核: rebindHost 换平台/控制器后, 固化的旧两帧准备不得对已替换实例发请求
+            if (canRequest() && currentPlatform === platform && currentController === controller) {
+                requestEnterPictureInPicture(currentPlatform, currentController)
+            }
+        }
+        pipEnterJob = sequence
+        // 实际 Job 完成 (含未启动即随 scope 取消, body/finally 不执行) 清理渲染态;
+        // 按序列身份防旧清理新; 请求在飞时由结算路径复位
+        sequence.invokeOnCompletion {
+            if (pipEnterJob === sequence && pipRequestSettle == null) {
+                _pipEntering.value = false
+            }
+        }
+    }
+
+    /**
+     * 手动入口: 手动请求先到, 待发的自动意图作废, 再走统一进入序列。
+     */
+    fun onEnterPictureInPicture(scope: CoroutineScope, canRequest: () -> Boolean = { true }) {
+        cancelAutoPictureInPicture()
+        enterPictureInPicture(scope, canRequest)
     }
 
     /**
      * 界面已按小窗语义绘制完成后真正请求系统进入 (调用方先等过两帧, 见画中画钮)。
      * 平台当场判定没进去时立刻结束请求期, 页面回到常规渲染。
+     * 平台/控制器为序列发起时的固化值 (rebindHost 换控制器不影响在飞请求)。
      */
-    fun requestEnterPictureInPicture() {
+    private fun requestEnterPictureInPicture(
+        currentPlatform: VideoPlayPlatformProvider?,
+        currentController: VideoPlayerController?,
+    ) {
         // 上一次请求没结算就被新请求顶掉: 它的信号不再改动状态 (结算身份对不上), 计时到点自行结束
         val settle = CompletableDeferred<Unit>()
         pipRequestSettle = settle
         val onSettled: () -> Unit = { settle.complete(Unit) }
-        if (platform?.enterPictureInPicture(controller, onSettled = onSettled) != true) onSettled()
+        if (currentPlatform?.enterPictureInPicture(currentController, onSettled = onSettled) != true) {
+            onSettled()
+        }
         scope.launch {
-            // 进入成功 / 进入失败 / 平台不回送结果三条路径都在这里收口。不能只等平台回传结果:
-            // 进入失败时平台把态置成与请求前相同的值, 取值不变就永远等不到结束信号, 页面会一直
-            // 停在纯画面渲染 (标题栏/控制栏/选集/手势全不见), 只能退出页面重进。
-            withTimeoutOrNull(PipRequestTimeoutMs) { settle.await() }
+            // 进入成功 / 进入失败 / 已在窗 都由平台按实际结果回传结束信号;
+            // 不再用固定超时推断平台结果。
+            settle.await()
             if (pipRequestSettle === settle) {
                 pipRequestSettle = null
                 _pipEntering.value = false
@@ -663,7 +927,29 @@ class VideoPlayScreenModel : ScreenModel {
      */
     fun onRetryLoad() {
         recreateControllerIfPlaceholder()
-        if (shared.isDirect) retryDirectPlay() else onRefreshChapter()
+        when {
+            shared.isDirect -> retryDirectPlay()
+            // 已装载章节: 原路重新解析本章内容 (保持原续播位置)
+            shared.curBook != null -> onRefreshChapter()
+            // 由书进入但内容未装载 (初始装载失败): 按已接纳目标重做本目标装载
+            else -> retryAcceptedBookContent()
+        }
+    }
+
+    /**
+     * 已接纳的由书目标装载失败后重试: 用冻结的接纳目标重做一次装载。
+     *
+     * 不经路由同输入去重 (同书同址的重试会被当成无变化吞掉), 也不恢复到上一个目标。
+     */
+    private fun retryAcceptedBookContent() {
+        val target = acceptedTarget as? VideoPlayTarget.FromBook ?: return
+        controller?.stop()
+        shared.acceptTarget(
+            target = target,
+            isSearchBook = acceptedIsSearchBook,
+            persistProgress = false,
+            locateProvider = { pendingLocate.also { pendingLocate = null } },
+        )
     }
 
     /**
@@ -795,6 +1081,26 @@ class VideoPlayScreenModel : ScreenModel {
         _state.update { it.copy(pendingBookmark = bookmark) }
     }
 
+    /**
+     * 从书籍详情返回: 只同步新书名与在架状态。
+     *
+     * 不重装书源、不切章、不重置进度 —— 那会把正在播的内容与位置一起丢掉。
+     */
+    fun onBookInfoReturned() {
+        val book = shared.curBook ?: return
+        val epoch = shared.contentEpoch
+        scope.launch {
+            val dbBook = AppDbProviders.get().bookDao.getBook(book.bookUrl)
+            // 查库期间可能已换目标或退出: 旧结果不得改新页面
+            if (shared.contentEpoch != epoch || shared.curBook !== book) return@launch
+            if (dbBook != null) {
+                book.name = dbBook.name
+                book.type = dbBook.type
+            }
+            _state.update { it.copy(bookName = book.name, inShelf = dbBook != null) }
+        }
+    }
+
     /** 清除待编辑书签 (Route 端 BookmarkDialog 关闭后调用) */
     fun clearPendingBookmark() {
         _state.update { it.copy(pendingBookmark = null) }
@@ -914,22 +1220,8 @@ data class VideoPlayUiState(
  * [VideoPlayerController.playback] 单一快照流现取, 见 [PlaybackSnapshot])。
  */
 sealed interface VideoPlayUiEvent {
-    /** 书籍数据更新 (对齐 VideoPlayActivity.titleText/durChapterIndex 初始化)。
-     *  chapterIndex/chapterPos 用于书签/目录回传定位 (对照 AudioPlayUiEvent.Init) */
-    data class ShowBook(
-        val book: BookRef,
-        val chapterIndex: Int? = null,
-        val chapterPos: Int? = null,
-    ) : VideoPlayUiEvent
-
     /** 显示错误 */
     data class ShowError(val message: String) : VideoPlayUiEvent
-
-    /**
-     * 外部直投起播 (对照 [io.legado.app.ui.root.VideoPlayTarget.Direct]):
-     * 不携书、不查书源、不拉章节, 页面按最小播放器渲染。
-     */
-    data class PlayDirect(val target: VideoPlayTarget.Direct) : VideoPlayUiEvent
 
     /** 书架状态更新 (对齐 Activity inShelf) */
     data class UpdateInShelf(val inShelf: Boolean) : VideoPlayUiEvent

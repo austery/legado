@@ -160,7 +160,7 @@ class ReaderEngine {
         if (candidate.name.trim().isEmpty() || candidate.name.trim() != original.name.trim() ||
             !matchesSwitchAuthor(original.author, candidate.author) ||
             bookId == oldBookId) throw InvalidInput("Select another listing with the same known title and author")
-        // At upstream 52519722, parsing can save a chapter title even with needSave=false (#111).
+        // At upstream 8c3e9417d, parsing can save a chapter title even with needSave=false (#111).
         if (shelfOperation { database.bookDao.getBook(candidate.bookUrl) } != null) {
             throw NativeShelfException(NativeShelfFailure.IDENTITY_CONFLICT, "Replacement identity conflicts with the shelf")
         }
@@ -256,7 +256,7 @@ class ReaderEngine {
                     prepared.candidate, prepared.catalog, prepared.chapter.url, prepared.body, prepared.source) {
                     val storage = BookStorageProviders.get()
                     storage.saveText(prepared.candidate, prepared.chapter, prepared.body)
-                    if (storage.getContent(prepared.candidate, prepared.chapter) != prepared.body) {
+                    if (storage.readChapterCache(prepared.candidate, prepared.chapter).getOrNull() != prepared.body) {
                         throw CacheUnavailable("Published replacement body could not be verified")
                     }
                 }
@@ -706,7 +706,7 @@ class ReaderEngine {
             LocalTxtBook.verifyIfOwned(entry.book)
             val chapter = entry.chapters.singleOrNull { it.url == reading.chapter.url && it.index == reading.chapter.index }
                 ?: throw MissingEntity("Chapter identity changed")
-            if (BookStorageProviders.get().getContent(entry.book, chapter) != reading.body) {
+            if (BookStorageProviders.get().readChapterCache(entry.book, chapter).getOrNull() != reading.body) {
                 throw CacheUnavailable("Displayed text changed in the cache; reopen the chapter before saving a bookmark")
             }
             val saved = database.nativeBookmarkDao.save(NSUUID().UUIDString, reading.sourceId, reading.bookId,
@@ -768,9 +768,10 @@ class ReaderEngine {
         if (position < 0) throw MissingEntity("Chapter is not in the catalog")
         val chapter = toc[position]
         val saved = AppDatabaseProviders.get().appDb.nativeResumeDao.get(bookId)
+        val storage = BookStorageProviders.get()
         // An owned TXT body always comes from the verified file, so an altered cache cannot supply anchors.
         val cached = if (LocalTxtBook.owns(book)) null
-            else BookStorageProviders.get().getContent(book, chapter)?.takeIf { it.isNotEmpty() }
+            else storage.readChapterCache(book, chapter).getOrNull()?.takeIf { it.isNotEmpty() }
         val expected = saved?.takeIf { it.chapterUrl == chapterId }
         val usable = cached?.takeIf {
             if (searchHit != null) cachedSearch.matches(searchHit, it)
@@ -784,8 +785,8 @@ class ReaderEngine {
                 validateBookmarkBody(bookmark, localBody)
                 if (searchHit != null && !cachedSearch.matches(searchHit, localBody)) throw CacheUnavailable("Search result no longer matches this chapter")
                 try {
-                    BookStorageProviders.get().saveText(book, chapter, localBody)
-                    if (BookStorageProviders.get().getContent(book, chapter) != localBody) {
+                    storage.saveText(book, chapter, localBody)
+                    if (storage.readChapterCache(book, chapter).getOrNull() != localBody) {
                         throw okio.IOException("Saved chapter body could not be verified")
                     }
                 } catch (error: CancellationException) {
@@ -811,7 +812,7 @@ class ReaderEngine {
             validateBookmarkBody(bookmark, downloaded)
             try {
                 BookHelpProviders.get().saveContent(source, book, chapter, downloaded)
-                if (BookStorageProviders.get().getContent(book, chapter) != downloaded) {
+                if (storage.readChapterCache(book, chapter).getOrNull() != downloaded) {
                     throw okio.IOException("Saved chapter body could not be verified")
                 }
             } catch (error: CancellationException) {
@@ -891,7 +892,7 @@ class ReaderEngine {
             LocalTxtBook.verifyIfOwned(entry.book)
             val chapter = entry.chapters.singleOrNull { it.url == reading.chapter.url && it.index == reading.chapter.index }
                 ?: throw StaleReading("Chapter identity changed")
-            if (BookStorageProviders.get().getContent(entry.book, chapter) != reading.body)
+            if (BookStorageProviders.get().readChapterCache(entry.book, chapter).getOrNull() != reading.body)
                 throw CacheUnavailable("Displayed text is not safely available in the chapter cache")
             val saved = AppDatabaseProviders.get().appDb.nativeResumeDao.save(reading.sourceId, reading.bookId,
                 chapter.url, chapter.index, reading.body, utf16Offset, reading.revision, reading.projection)
@@ -973,7 +974,9 @@ class ReaderEngine {
                     if (serialized) EngineHost.gate.withLock { execute() } else execute()
                 }
             } catch (e: CancellationException) {
-                EngineFailure(EngineErrorCode.CANCELLED, "Request cancelled")
+                // A source deadline can expire while the caller's request is still active.
+                if (e is TimeoutCancellationException && operationJob.isActive) failure(e)
+                else EngineFailure(EngineErrorCode.CANCELLED, "Request cancelled")
             } catch (e: Exception) {
                 failure(e)
             }

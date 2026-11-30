@@ -93,7 +93,9 @@ internal class OfflineCache(private val scope: CoroutineScope,
     }
 
     private suspend fun availability(entry: NativeShelfEntry, chapter: BookChapter): OfflineAvailability {
-        val body = storage.getContent(entry.book, chapter)
+        val body = storage.readChapterCache(entry.book, chapter).getOrElse {
+            return OfflineAvailability.UNAVAILABLE
+        }
         val resume = dao.resume(entry.book.bookUrl)?.takeIf { it.chapterUrl == chapter.url }
         if (body.isNullOrBlank()) return if (storage.hasContent(entry.book, chapter))
             OfflineAvailability.UNAVAILABLE else OfflineAvailability.MISSING
@@ -262,7 +264,9 @@ internal class OfflineCache(private val scope: CoroutineScope,
                 check(chapter.url !in protected(current)) { "Chapter became protected" }
                 currentCoroutineContext().ensureActive()
                 BookHelpProviders.get().saveContent(source, current.book, chapter, body)
-                check(storage.getContent(current.book, chapter) == body) { "Cache write could not be verified" }
+                check(storage.readChapterCache(current.book, chapter).getOrNull() == body) {
+                    "Cache write could not be verified"
+                }
             }
         }
         true

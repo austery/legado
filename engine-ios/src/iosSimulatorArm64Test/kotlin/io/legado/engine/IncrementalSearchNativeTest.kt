@@ -12,16 +12,27 @@ import io.legado.app.data.DatabaseMigrations
 import io.legado.app.data.NativeDatabaseDriver
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.atomicfu.atomic
 import io.legado.app.help.DefaultDataResourceProvider
 import io.legado.app.help.DefaultDataResourceProviders
 import io.legado.app.help.config.AppConfigAccessor
 import io.legado.app.help.config.AppConfigProviders
+import io.legado.app.help.http.BackstageWebViewFactory
+import io.legado.app.help.http.BackstageWebViewHandle
+import io.legado.app.help.http.BackstageWebViewProviders
+import io.legado.app.help.http.StrResponse
 import io.legado.app.data.AppDatabaseProviders
 import io.legado.app.data.NativeAppDatabaseProvider
 import io.legado.app.data.IosDatabaseDriver
 import io.legado.app.data.AppDatabaseProvider
+import io.legado.app.help.book.BookStorageProviders
+import io.legado.app.help.book.NativeBookStorage
+import kotlinx.serialization.json.JsonPrimitive
+import okio.FileSystem
+import okio.IOException
 import platform.Foundation.NSUUID
 import platform.Foundation.NSTemporaryDirectory
 import platform.Foundation.NSProcessInfo
@@ -35,6 +46,7 @@ import platform.Foundation.runUntilDate
 import platform.Foundation.dateWithTimeIntervalSinceNow
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.test.assertFalse
@@ -396,6 +408,36 @@ class IncrementalSearchNativeTest {
     }
 
     @Test
+    fun directoryAtChapterCachePathIsUnavailableOffline() = withFixture("fast") { fixture ->
+        val engine = fixture.engine
+        val source = fixture.base + "/fast"
+        val book = assertNotNull(awaitReply { engine.search(source, "work", 1, it) } as? SearchReply).books.single()
+        assertNotNull(awaitReply { engine.loadBook(source, book.id, it) } as? BookReply)
+        assertNotNull(awaitReply { engine.loadToc(source, book.id, it) } as? TocReply)
+        assertNotNull(awaitReply { engine.addToShelf(source, book.id, it) } as? ShelfEntryReply)
+        val entry = runBlocking { AppDatabaseProviders.get().appDb.nativeShelfDao.openBook(source, book.id) }
+        val chapter = entry.chapters.first { !it.isVolume }
+        val fs = FileSystem.SYSTEM
+        val root = FileSystem.SYSTEM_TEMPORARY_DIRECTORY / ("native-chapter-cache-" + NSUUID().UUIDString)
+        val previousStorage = BookStorageProviders.get()
+        val storage = NativeBookStorage(root.toString())
+        val path = root / storage.getFolderName(entry.book) / chapter.getFileName()
+        try {
+            fs.createDirectories(path)
+            assertFailsWith<IOException> { storage.getContent(entry.book, chapter) }
+            BookStorageProviders.register(storage)
+            val reply = awaitReply { engine.offlineStatus(source, book.id, it) }
+            val status = assertNotNull(reply as? OfflineStatus, (reply as? EngineFailure)?.message)
+            assertEquals(OfflineAvailability.UNAVAILABLE, status.chapters.single { it.chapterId == chapter.url }.availability)
+            val opened = awaitReply { engine.loadChapter(source, book.id, chapter.url, true, it) }
+            assertEquals(EngineErrorCode.CACHE_UNAVAILABLE, assertNotNull(opened as? EngineFailure).code)
+        } finally {
+            BookStorageProviders.register(previousStorage)
+            fs.deleteRecursively(root)
+        }
+    }
+
+    @Test
     fun controlledTitleAuthorAndCombinedQueriesReachTheSourceWithoutRewritingInput() = withFixture("fast") { fixture ->
         for (query in listOf("Shared work", "Fixture author", "Shared work Fixture author")) {
             val done = fixture.start(query = query).awaitUpdate { it.phase == SearchPhase.IDLE }
@@ -415,6 +457,46 @@ class IncrementalSearchNativeTest {
         val timeout = done.sources.single { it.sourceId.endsWith("/timeout") }
         assertEquals(SearchSourceStatus.FAILED, timeout.status)
         assertEquals(EngineErrorCode.TIMEOUT, timeout.failure?.code)
+    }
+
+    @Test
+    fun singleSourceSearchDistinguishesSourceDeadlineFromCallerCancellation() = withFixture("deadline") { fixture ->
+        val previous = BackstageWebViewProviders.get()
+        val source = fixture.base + "/deadline"
+        val fixtureUrl = fixture.base + "/search/deadline?"
+        val sourceEntered = atomic(false)
+        BackstageWebViewProviders.register(object : BackstageWebViewFactory {
+            override fun create(url: String?, html: String?, encode: String?, tag: String?,
+                headerMap: Map<String, String>?, sourceRegex: String?, overrideUrlRegex: String?,
+                javaScript: String?, delayTime: Long): BackstageWebViewHandle {
+                if (url == null || !url.startsWith(fixtureUrl)) {
+                    return previous.create(url, html, encode, tag, headerMap,
+                        sourceRegex, overrideUrlRegex, javaScript, delayTime)
+                }
+                val expires = url.startsWith(fixtureUrl + "key=timeout&")
+                return object : BackstageWebViewHandle {
+                    override suspend fun getStrResponse(): StrResponse {
+                        // Trigger the coroutine deadline without racing an HTTP client timer.
+                        if (expires) withTimeout(20) { awaitCancellation() }
+                        sourceEntered.value = true
+                        awaitCancellation()
+                    }
+                }
+            }
+        })
+        try {
+            val timeout = awaitReply { fixture.engine.search(source, "timeout", 1, it) }
+            assertEquals(EngineErrorCode.TIMEOUT, assertNotNull(timeout as? EngineFailure).code)
+
+            val cancelled = awaitReply { completion ->
+                val request = fixture.engine.search(source, "cancel", 1, completion)
+                pumpUntil { sourceEntered.value }
+                request.cancel()
+            }
+            assertEquals(EngineErrorCode.CANCELLED, assertNotNull(cancelled as? EngineFailure).code)
+        } finally {
+            BackstageWebViewProviders.register(previous)
+        }
     }
 
     private class Probe(val engine: ReaderEngine, query: String, sources: List<String>) {
@@ -540,6 +622,8 @@ class IncrementalSearchNativeTest {
                 NSRunLoop.currentRunLoop.runUntilDate(NSDate.dateWithTimeIntervalSinceNow(0.01))
         }
         private fun sourceJson(base: String, kinds: List<String>): String = kinds.joinToString(prefix = "[", postfix = "]") { kind ->
+            val searchUrl = "$base/search/$kind?key={{key}}&page={{page}}" +
+                if (kind == "deadline") """, {"webView":true}""" else ""
             val nameRule = if (kind == "interaction")
                 "@js:java.startBrowser('https://fixture.invalid','Verify'); 'Shared work';" else "class.book@text"
             val chapterNameRule = when (kind) {
@@ -547,7 +631,7 @@ class IncrementalSearchNativeTest {
                 "manual-book-url" -> "text@js:if (result == 'New chapter') { book.bookUrl = book.bookUrl + '/changed'; } result;"
                 else -> "text"
             }
-            """{"bookSourceUrl":"$base/$kind","bookSourceName":"Search fixture $kind","bookSourceType":0,"enabled":true,"searchUrl":"$base/search/$kind?key={{key}}&page={{page}}","ruleSearch":{"bookList":"tag.article","name":"$nameRule","author":"class.author@text","bookUrl":"class.book@href","hasMoreRule":"result.indexOf('data-more=' + String.fromCharCode(34) + 'true') >= 0"},"ruleBookInfo":{"canReName":"true","name":"tag.h1@text","author":"class.author@text","intro":"class.intro@text","tocUrl":"class.toc@href"},"ruleToc":{"chapterList":"class.chapter","chapterName":"$chapterNameRule","chapterUrl":"href"},"ruleContent":{"content":"class.content@html"}}"""
+            """{"bookSourceUrl":"$base/$kind","bookSourceName":"Search fixture $kind","bookSourceType":0,"enabled":true,"searchUrl":${JsonPrimitive(searchUrl)},"ruleSearch":{"bookList":"tag.article","name":"$nameRule","author":"class.author@text","bookUrl":"class.book@href","hasMoreRule":"result.indexOf('data-more=' + String.fromCharCode(34) + 'true') >= 0"},"ruleBookInfo":{"canReName":"true","name":"tag.h1@text","author":"class.author@text","intro":"class.intro@text","tocUrl":"class.toc@href"},"ruleToc":{"chapterList":"class.chapter","chapterName":"$chapterNameRule","chapterUrl":"href"},"ruleContent":{"content":"class.content@html"}}"""
         }
     }
 }

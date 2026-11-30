@@ -9,8 +9,16 @@ import io.legado.app.help.book.effectiveBookSaveDir
 import io.legado.app.help.book.requireBookSaveDir
 import io.legado.app.help.file.OhosDirAuthorizations
 import io.legado.app.lib.webdav.WebDav
+import io.legado.app.napi.OhosNativeBridge
+import io.legado.app.utils.KS_JSON
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 import io.legado.app.utils.File
 import io.legado.app.utils.InputStream
+import io.legado.app.utils.ensureParentDirectory
 import io.legado.app.utils.inputStream
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.coroutines.Job
@@ -82,6 +90,33 @@ class OhosAuthorizedFileBookAccessor(
     override fun getHandler(book: Book): BaseFileBook =
         withActivation(book) { delegate.getHandler(book) }
 
+    /** 目录列举与目录书读取: 目录在应用容器外时先激活同用途持久授权。 */
+    override fun listDirChildren(dirRef: String): List<DirEntry>? {
+        val path = delegate.resolveLocalFile(dirRef).path
+        return withActivation(path) { delegate.listDirChildren(dirRef) }
+    }
+
+    override fun openLocalFileRef(ref: String): InputStream? {
+        val path = delegate.resolveLocalFile(ref).path
+        return withActivation(path) { delegate.openLocalFileRef(ref) }
+    }
+
+    /**
+     * 媒体封面: 经 ArkTS 媒体能力取内嵌专辑封面 (音频) / 视频首帧, 结果由 media 事件回送。
+     * 超时或取不到图返回 false, 界面回落默认封面。
+     */
+    override fun extractMediaCover(fileRef: String, destPath: String): Boolean {
+        val path = delegate.resolveLocalFile(fileRef).path
+        // ArkTS 侧直接按目标路径建文件, 父目录缺失即写失败: 输出前先建好封面缓存父目录
+        File(destPath).ensureParentDirectory()
+        return withActivation(path) { OhosMediaCover.fetch(path, destPath) }
+    }
+
+    override fun findSidecarRef(mediaRef: String, suffix: String): String? {
+        val path = delegate.resolveLocalFile(mediaRef).path
+        return withActivation(path) { delegate.findSidecarRef(mediaRef, suffix) }
+    }
+
     override fun importLocalFile(uriStr: String): Book =
         // 源文件 (可能在别的授权目录, 含导入页浏览到的文件) 与解出书籍的落地目录 ("书籍保存位置")
         // 都要激活授权 (同属书籍文件用途); 落地目录只有压缩包分支会写 (由 delegate 内部调
@@ -115,6 +150,18 @@ class OhosAuthorizedFileBookAccessor(
     ): List<Book> = withActivation(delegate.resolveLocalFile(archiveFileUri).path) {
         withSaveDirActivation {
             delegate.importFromArchive(archiveFileUri, saveFileName, parent, filter)
+        }
+    }
+
+    override fun importFromArchive(
+        archiveFileUri: String,
+        saveFileName: String?,
+        parent: kotlinx.coroutines.Job?,
+        filter: ((String) -> Boolean)?,
+        hook: FileBookAccessor.ArchiveSaveHook?,
+    ): List<Book> = withActivation(delegate.resolveLocalFile(archiveFileUri).path) {
+        withSaveDirActivation {
+            delegate.importFromArchive(archiveFileUri, saveFileName, parent, filter, hook)
         }
     }
 
@@ -234,3 +281,46 @@ fun registerOhosFileBookAccessor() {
     FileBookProviders.register(OhosAuthorizedFileBookAccessor())
     ZipFileWrapperFactoryProviders.register(OhosZipFileWrapperFactory())
 }
+
+/**
+ * 鸿蒙媒体封面取图桥: 发一条 media 命令, 等 ArkTS 回送 coverDone。
+ *
+ * 命令与回执走既有 media 桥 (playerId = mediaCover 独立通道), 不新建第二条通道。
+ */
+private object OhosMediaCover {
+
+    private const val PLAYER_ID = "mediaCover"
+    private const val TIMEOUT_MS = 5_000L
+
+    fun fetch(srcPath: String, destPath: String): Boolean = runBlocking {
+        val result = CompletableDeferred<Boolean>()
+        OhosNativeBridge.setMediaEventListener(PLAYER_ID) { json ->
+            if (json.contains("coverDone") && !result.isCompleted) {
+                result.complete(json.contains("ok"))
+            }
+        }
+        try {
+            OhosNativeBridge.sendMediaCommand(
+                KS_JSON.encodeToString(
+                    MediaCoverCommand(
+                        playerId = PLAYER_ID,
+                        action = "fetchMediaCover",
+                        path = srcPath,
+                        coverPath = destPath,
+                    )
+                )
+            )
+            withTimeoutOrNull(TIMEOUT_MS) { result.await() } ?: false
+        } finally {
+            OhosNativeBridge.setMediaEventListener(PLAYER_ID, null)
+        }
+    }
+}
+
+@Serializable
+private data class MediaCoverCommand(
+    val playerId: String,
+    val action: String,
+    val path: String,
+    val coverPath: String,
+)

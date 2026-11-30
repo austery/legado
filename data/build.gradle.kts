@@ -419,6 +419,10 @@ kotlin {
                 // 不能进 commonMain; 由 OhosTargetConventionPlugin 在 ohos 配置上把标准 ksoup
                 // 替换为 :modules:ksoup-ohos, 其余平台照常解析标准 ksoup。
                 implementation(libs.ksoup)
+                // WebDav 动态认证的 URL 范围比较: 只做 URI 规范化/分段比较, 不自写 URI 解析。
+                // 上游无 ohosArm64 变体, ohos 配置由 OhosTargetConventionPlugin 替换为
+                // :modules:uri-reference-ohos (构建期解包同一份 sources 重编)。
+                api(libs.uri.reference)
                 implementation(libs.kotlinx.serialization.json)
                 // 兼容层 AnimeFilterList 的 @Stable 注解: 引官方 CMP runtime (jvm/android 变体齐全,
                 // 鸿蒙模式 cmp 被切 fork 后无 jvm 变体会挂全 target 解析); ohos 配置由
@@ -476,6 +480,9 @@ kotlin {
                     // EpubParser 全链只被 nativeMain 消费: 依赖声明在此, Android/desktop
                     // 不解析; ohos 配置经 OhosTargetConventionPlugin 替换为 :modules:epub4kmp-ohos
                     implementation(libs.epub4kmp.core)
+                    // CF 挑战根 URL/host 提取复用 Ktor Url (两端各自已带同库: ios 3.5.2 /
+                    // ohos 3.3.3 fork); 禁止手写 substring 解析 (丢端口/IPv6 方括号)
+                    implementation(libs.ktor.client.core)
                 }
             }
         } else null
@@ -485,7 +492,6 @@ kotlin {
                 dependsOn(nativeMain!!)
                 dependencies {
                     implementation(libs.androidx.sqlite.framework)
-                    implementation(libs.ktor.client.core)
                     implementation(libs.ktor.client.darwin)
                 }
                 // 非 mac: nskeyvalueobserving cinterop (需 Xcode sysroot) 无法生成,
@@ -493,6 +499,7 @@ kotlin {
                 // 同签名 stub 类顶替 (与旧 :shared 同款处理)。
                 if (!isMacHost) {
                     kotlin.exclude(
+                        "io/legado/app/help/media/AvPictureInPicturePossibleObserver.ios.kt",
                         "io/legado/app/help/media/AvPlayerBufferingObserver.ios.kt",
                         "io/legado/app/help/media/AvPlayerItemStatusObserver.ios.kt",
                     )
@@ -525,8 +532,7 @@ kotlin {
             val ohosMain = maybeCreate("ohosMain").apply {
                 dependsOn(nativeMain!!)
                 dependencies {
-                    implementation(libs.ktor.client.core)
-                    implementation(libs.ktor.client.cio)
+                    implementation(libs.ktor.client.curl)
                 }
             }
             maybeCreate("ohosArm64Main").apply {

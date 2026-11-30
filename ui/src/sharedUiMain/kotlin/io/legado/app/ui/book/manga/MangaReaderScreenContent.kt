@@ -31,6 +31,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -105,6 +106,7 @@ import legado.ui.generated.resources.previous_chapter
 import legado.ui.generated.resources.refresh
 import legado.ui.generated.resources.reload
 import legado.ui.generated.resources.review
+import legado.ui.generated.resources.unlimited
 import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.compose.resources.stringResource
 
@@ -149,7 +151,8 @@ private val mangaMenuKey = listOf(AppShortcut(Key.Menu))
  * @param onNextChapter 下一章
  * @param onPrevPage 上一页（提供后键盘上翻键优先调用，否则整屏回滚）
  * @param onNextPage 下一页（提供后键盘下翻键/空格优先调用，否则整屏前滚）
- * @param onCenterItemChanged 居中页变化（对照 app 端 onCenterItemChanged: 驱动跨章/进度）。
+ * @param onCenterItemChanged 居中页变化（对照 app 端 onCenterItemChanged: 驱动跨章/进度）;
+ *   末三参是上报者所属显示批次 (书籍地址、书源地址、代际), 供接收方丢弃被替换批次的迟到回调。
  *   第二参 reanchored=true 表示本次上报来自 items 重建后的按 key 重锚而非滚动, 不得据此跨章
  * @param onSeekToPage SeekBar 拖动定位到章内页 (对照 app 端 skipToPage)
  * @param onRetry 错误重试
@@ -205,7 +208,7 @@ fun MangaReaderScreenContent(
     onNextChapter: () -> Unit,
     onPrevPage: (() -> Unit)? = null,
     onNextPage: (() -> Unit)? = null,
-    onCenterItemChanged: (BaseMangaPage, Boolean) -> Unit = { _, _ -> },
+    onCenterItemChanged: (BaseMangaPage, Boolean, String, String?, Int) -> Unit = { _, _, _, _, _ -> },
     /** 定位请求已被消费 (回调状态持有者清空请求, 对照官方 UI 事件"消费后回报"口径) */
     onPositionRequestConsumed: (MangaPositionRequest) -> Unit = {},
     onSeekToPage: (Int) -> Unit = {},
@@ -289,7 +292,9 @@ fun MangaReaderScreenContent(
     renderState.grayEnabled = grayEnabled
     // 对照 app 端 initRenderLayer: GIF 播完翻页只在横向模式生效
     renderState.gifAutoNext = gifAutoNext && horizontal
-    renderState.preloadCount = preDownloadNum
+    // -1 不限制预载数量 (方向和触发仍由可见区间驱动); 正数按运行时有效值收敛到 0..30
+    renderState.preloadCount = preDownloadNum.coerceIn(0, 30)
+    renderState.preloadUnlimited = preDownloadNum < 0
     renderState.preloadExecutor = preloadImage
 
     /**
@@ -407,7 +412,10 @@ fun MangaReaderScreenContent(
 
     // 居中页变化驱动跨章/进度/信息条 (对照 app 端 onCenterItemChanged)
     renderState.onCenterItemChanged = { position, reanchored ->
-        items.getOrNull(position)?.let { onCenterItemChanged(it, reanchored) }
+        // 带上本批身份: 迟到回调在批次被替换后到达时, 接收方据它整条丢弃
+        items.getOrNull(position)?.let {
+            onCenterItemChanged(it, reanchored, contentBookUrl, bookSource?.bookSourceUrl, contentGeneration)
+        }
     }
     // 仅在滚动彻底停止后装填居中页 GIF, 避免滑动途中提前播完停在末帧
     renderState.onScrollIdle = { renderState.syncGifAutoNextForCurrentPage() }
@@ -496,15 +504,20 @@ fun MangaReaderScreenContent(
             renderState,
             // pageCell 在签名里位于 footer 之前, 不能用尾随 lambda (会绑到 footer)
             pageCell = { item, index ->
-                MangaPageCell(
-                    url = item.mImageUrl,
-                    horizontal = horizontal,
-                    imageSlot = imageSlot,
-                    colorFilterConfig = colorFilterConfig,
-                    grayEnabled = grayEnabled,
-                    index = index,
-                    renderState = renderState,
-                )
+                // 页身份含书与书源: 换书/换源后同名包内页 (001.jpg) 必须整格重建 ——
+                // 只重启图片协程不够, produceState 的 state 不带键, 首帧仍会显示旧位图;
+                // 外层分组会一并重建进度监听、图槽、重试计数与 GIF 注册
+                key(contentBookUrl, bookSource?.bookSourceUrl, item.mImageUrl) {
+                    MangaPageCell(
+                        url = item.mImageUrl,
+                        horizontal = horizontal,
+                        imageSlot = imageSlot,
+                        colorFilterConfig = colorFilterConfig,
+                        grayEnabled = grayEnabled,
+                        index = index,
+                        renderState = renderState,
+                    )
+                }
             },
         )
 
@@ -593,9 +606,10 @@ internal sealed interface MangaJumpResolution {
  * 定位请求消费判定: 请求必须与**内容自身快照**同书且不落后于请求代际才可消费
  * (纯逻辑, 供回归测试)。
  *
- * - 同书: 与批次自身 [contentBookUrl] 核对, 异书遗留请求作废;
- * - 同代: 批次 [contentGeneration] 落后于请求即为旧代 (新请求先于 combine 发射落到旧
- *   items 上的滞后窗口), 保留请求等新批; 目标章未进 items 同样保留。
+ * - 同代优先: 批次 [contentGeneration] 落后于请求即为旧代 (新请求先于 combine 发射落到旧
+ *   items 上的滞后窗口), 保留请求等新批 —— 旧批不得把新请求判成异书而清掉;
+ * - 同书: 代次已够时再与批次自身 [contentBookUrl] 核对, 异书遗留请求作废;
+ * - 目标章未进 items 同样保留。
  */
 internal fun jumpResolutionFor(
     request: MangaPositionRequest,
@@ -605,8 +619,9 @@ internal fun jumpResolutionFor(
     curFinish: Boolean,
 ): MangaJumpResolution = when {
     contentBookUrl.isEmpty() -> MangaJumpResolution.Wait
-    request.bookUrl != contentBookUrl -> MangaJumpResolution.Stale
+    // 代次优先: 较旧代批次对新请求一律保留, 等新批到达后再判书籍归属 (A 旧批不能清 B 的请求)
     contentGeneration < request.generation -> MangaJumpResolution.Wait
+    request.bookUrl != contentBookUrl -> MangaJumpResolution.Stale
     !curFinish || items.isEmpty() -> MangaJumpResolution.Wait
     jumpIndexFor(request, items) == null -> MangaJumpResolution.Wait
     else -> MangaJumpResolution.Apply
@@ -1000,7 +1015,11 @@ private fun MangaOverflowMenu(
     onAddBookmark: () -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
-    val preDownloadText = stringResource(Res.string.pre_download_m, preDownloadNum)
+    val preDownloadText = if (preDownloadNum < 0) {
+        stringResource(Res.string.unlimited)
+    } else {
+        stringResource(Res.string.pre_download_m, preDownloadNum)
+    }
     val hideTitleText = stringResource(Res.string.hide_manga_title)
     val autoPageText = stringResource(Res.string.enable_auto_page_scroll)
     val autoPageSpeedText = stringResource(Res.string.manga_auto_page_speed, autoPageSpeed)
@@ -1182,12 +1201,15 @@ private fun LazyItemScope.MangaPageCell(
     // 状态完全由平台图片槽经 onLoadState 上报 (Android onStateChange / Coil LaunchedEffect),
     // 不设 onSizeChanged 兜底 —— 兜底会在 LOADING 时把占位高度误判为出图, 与平台上报互相
     // 覆写导致"转圈闪现/ERROR 被盖/高度 H↔内容 抖动" (桌面端"一直加载中"观感)
-    var load by remember(url) { mutableStateOf(MangaCellState.LOADING) }
-    // 下载进度文本 (对照原版 MangaPageImageView.onProgress → 转圈内百分比; 原版布局初始文本为 "0%")。
-    // 初始即显示 0% (加载开始就有进度字, 不等到第一个进度回调)
-    var progress by remember(url) { mutableStateOf("0%") }
+    // 换书/换源后同名包内页的加载态/重试计数/进度由外层 key(书, 书源, 页) 整格重建来隔离,
+    // 不再在这里另设状态键
+    var load by remember { mutableStateOf(MangaCellState.LOADING) }
     // 重试计数: "重新加载"点击自增, 平台图片槽据此重试 (重试跳过内存缓存读但仍写回)
-    var retryTick by remember(url) { mutableStateOf(0) }
+    var retryTick by remember { mutableStateOf(0) }
+    // 下载进度文本 (对照原版 MangaPageImageView.onProgress → 转圈内百分比; 原版布局初始文本为 "0%")。
+    // 初始即显示 0% (加载开始就有进度字, 不等到第一个进度回调); 重试时归零,
+    // 与重新注册的进度监听同起算点
+    var progress by remember(retryTick) { mutableStateOf("0%") }
     val cellModifier = when {
         horizontal -> Modifier.fillParentMaxSize()
         load == MangaCellState.SUCCESS -> Modifier.fillMaxWidth()

@@ -65,6 +65,7 @@ import com.fleeksoft.ksoup.nodes.Element
 import com.fleeksoft.ksoup.nodes.TextNode
 import io.legado.app.data.entities.Book
 import io.legado.app.help.book.isVideo
+import io.legado.app.help.book.isMediaDirBook
 import io.legado.app.help.book.isWebFile
 import io.legado.app.ui.compose.component.AppDropdownMenu
 import io.legado.app.ui.compose.component.AppFilletTextButton
@@ -88,7 +89,6 @@ import legado.ui.generated.resources.Res
 import legado.ui.generated.resources.allow_update
 import legado.ui.generated.resources.author
 import legado.ui.generated.resources.book_info
-import legado.ui.generated.resources.book_intro
 import legado.ui.generated.resources.book_name
 import legado.ui.generated.resources.clear_cache
 import legado.ui.generated.resources.copy_book_url
@@ -136,7 +136,7 @@ import org.jetbrains.compose.resources.stringResource
  *   - upload_to_remote / download_to_local / to_top / login / review
  *   - set_source_variable / set_book_variable / copy_book_url / copy_toc_url
  *   - allow_update / split_long_chapter (已存在) / clear_cache / log (已存在)
- *   - book_name / author / loading / read_dur_progress / other / book_intro
+ *   - book_name / author / loading / read_dur_progress / other
  *   - remove_from_bookshelf / add_to_bookshelf / reading
  *
  * Color key (color):
@@ -552,12 +552,14 @@ private fun InfoOverflowMenu(
             val dismiss = { expanded = false }
             // 刷新: 等价下拉刷新 (onRefresh), 无下拉手势的端 (如桌面) 走此入口
             MenuItem(rememberString("refresh")) { dismiss(); actions.onRefresh() }
-            if (menu.isLocal) {
+            // 目录书的源是一整个目录 (远端目录书更是远程引用): 没有可上传/下载的单文件
+            val mediaDirBook = state.book?.isMediaDirBook == true
+            if (menu.isLocal && state.book?.isVideo != true && !mediaDirBook) {
                 MenuItem(stringResource(Res.string.upload_to_remote)) {
                     dismiss(); actions.onUploadBook()
                 }
             }
-            if (menu.isWebDav) {
+            if (menu.isWebDav && state.book?.isVideo != true && !mediaDirBook) {
                 MenuItem(stringResource(Res.string.download_to_local)) {
                     dismiss(); actions.onDownloadToLocal()
                 }
@@ -949,10 +951,12 @@ private fun IntroSection(
     modifier: Modifier,
 ) {
     val intro = state.book?.getDisplayIntro()
-    if (intro.isNullOrBlank() || !intro.contains('<')) {
+    // 原版对空简介直接置空文本 (不留占位标题), 这里同样不渲染整段
+    if (intro.isNullOrBlank()) return
+    if (!intro.contains('<')) {
         SelectionContainer(modifier.fillMaxWidth()) {
             Text(
-                text = intro ?: stringResource(Res.string.book_intro),
+                text = intro,
                 color = AppTheme.colors.secondaryText,
                 fontSize = 14.sp,
             )

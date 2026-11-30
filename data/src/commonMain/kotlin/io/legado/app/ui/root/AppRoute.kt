@@ -54,10 +54,6 @@ sealed interface AppRoute {
     data object TvBox : AppRoute
 
     @Serializable
-    @SerialName("manga_extension_repos")
-    data object MangaExtensionRepos : AppRoute
-
-    @Serializable
     @SerialName("explore_show")
     data class ExploreShow(
         val source: BookSource,
@@ -118,6 +114,27 @@ sealed interface AppRoute {
         val chapterPos: Int? = null,
     ) : AppRoute
 
+    /**
+     * 外部交给我们的可直接播放音频 (本地文件 / content URI): 没有书、不查书源、
+     * 不拉目录、不落进度、不写书签。需要书源规则解析的网页地址不走这里。
+     *
+     * [url] 必须是已归一化的可播 URI (带 http/https/file/content scheme)。
+     */
+    @Serializable
+    @SerialName("audio_direct")
+    data class AudioDirect(
+        val url: String,
+        val title: String? = null,
+    ) : AppRoute {
+        /** 标题栏显示名: 显式标题优先, 否则取地址末段 (先切掉 fragment/query)。 */
+        val displayTitle: String
+            get() = title?.takeIf { it.isNotBlank() }
+                ?: url.substringBefore('#').substringBefore('?')
+                    .substringAfterLast('/').substringAfterLast('\\')
+                    .takeIf { it.isNotBlank() }
+                ?: url
+    }
+
     @Serializable
     @SerialName("video_play")
     data class VideoPlay(
@@ -134,6 +151,11 @@ sealed interface AppRoute {
         val legacyBook: BookRef? = null,
         val chapterIndex: Int? = null,
         val chapterPos: Int? = null,
+        /**
+         * 首次打开小窗意图: openVideoPlayer JS 直投为 true 时宿主进现有系统小窗
+         * (desktop 忽略小窗意图, 普通现有窗口播放)。
+         */
+        val isFloat: Boolean = false,
     ) : AppRoute {
         init {
             // 两个字段都没有 = 快照被写坏/伪造 (本项目两个 writer 都必带 target)。
@@ -387,6 +409,22 @@ sealed interface BookRef {
         override val bookUrl: String get() = value.bookUrl
     }
 }
+
+/**
+ * 书籍来源标识: 内容身份 = 书址 + 来源 (单页导航/换内容判定用)。
+ *
+ * 搜索书与书架行都取自身 origin; 不从 Book 的可变字段反推。
+ */
+val BookRef.originKey: String
+    get() = when (this) {
+        is BookRef.Stored -> value.origin
+        is BookRef.Search -> value.origin
+    }
+
+/** 内容身份 (书): 书址 + 来源。两个不可变值, 由路由快照拍下后冻结。 */
+data class BookContentKey(val bookUrl: String, val origin: String)
+
+val BookRef.contentKey: BookContentKey get() = BookContentKey(bookUrl, originKey)
 
 /**
  * Book → 路由可序列化快照。

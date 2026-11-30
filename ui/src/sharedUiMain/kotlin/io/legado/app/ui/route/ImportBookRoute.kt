@@ -10,8 +10,10 @@ import io.legado.app.help.config.AppConfigProviders
 import io.legado.app.help.coroutine.IoDispatcher
 import io.legado.app.help.toast.Toasters
 import io.legado.app.ui.book.import.ImportFileItem
+import io.legado.app.ui.book.import.chooseMediaDirType
 import io.legado.app.ui.book.import.local.ImportBookScreen
 import io.legado.app.ui.book.import.local.ImportBookScreenModel
+import io.legado.app.ui.book.import.local.ImportBookShared
 import io.legado.app.ui.book.import.local.ImportBookUiActions
 import io.legado.app.ui.book.import.local.ImportBookUiEvent
 import io.legado.app.ui.compose.platform.AppBackHandler
@@ -91,6 +93,14 @@ fun ImportBookRoute(
             platform.pickImportFolder()
         }
 
+        // 目录书: 先定内容类型 (视频/音频/漫画), 再经既有“书籍目录”选择器选定目录并直接引用导入
+        override fun onImportMediaDir() {
+            scope.launch {
+                val type = chooseMediaDirType(screenModel.importStages) ?: return@launch
+                platform.importLocalMediaDir(type, scope)
+            }
+        }
+
         // 选文件导入: 面板多选 → 应用侧按扩展名复核 (面板过滤只是收敛可选范围) → 直接上架,
         // 不经列表勾选 (书放在提供方根目录这类选不到目录的位置也能导入)
         override fun onPickFiles() {
@@ -100,8 +110,7 @@ fun ImportBookRoute(
                 }
                 if (picked.isEmpty()) return@launch
                 val (supported, unsupported) = picked.partition {
-                    it.name.matches(AppPattern.bookFileRegex) ||
-                        it.name.matches(AppPattern.archiveFileRegex)
+                    it.name.matches(AppPattern.bookImportFileRegex)
                 }
                 unsupported.forEach { Toasters.get().toast("不支持的文件: ${it.name}") }
                 if (supported.isEmpty()) return@launch
@@ -173,10 +182,19 @@ fun ImportBookRoute(
             }
         }
 
-        // 对照 onItemLongClick: 可勾选条目长按打开阅读页
+        // 对照 onItemLongClick: 可勾选条目长按打开阅读页; 目录长按直接把该目录上架为目录书
+        // (内容类型仍先选, 省掉"先选类型再弹目录选择器"两步; 目录只被引用, 不复制其中文件)
         override fun onItemLongClick(item: ImportFileItem) {
-            if (!item.isUpDir && !item.isDir && !item.isOnBookShelf) {
-                platform.openImportedBookReader(item, scope, screenModel.importStages)
+            when {
+                item.isUpDir -> Unit
+                item.isDir -> scope.launch {
+                    val type = chooseMediaDirType(screenModel.importStages) ?: return@launch
+                    val dirRef = ImportBookShared.dirRefKeyOf(item) ?: return@launch
+                    platform.importLocalMediaDir(type, scope, dirRef)
+                }
+
+                !item.isOnBookShelf ->
+                    platform.openImportedBookReader(item, scope, screenModel.importStages)
             }
         }
     }

@@ -1,11 +1,11 @@
 package io.legado.app.help.book
 
-import io.legado.app.constant.AppLog
 import io.legado.app.constant.AppPattern
 import io.legado.app.constant.EventBus
 import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookChapter
+import io.legado.app.data.entities.BookSource
 import io.legado.app.help.FileUtilsCommon
 import io.legado.app.help.RuleBigDataProviders
 import io.legado.app.help.config.AppConfigProviders
@@ -14,6 +14,7 @@ import io.legado.app.help.coroutine.runBlockingInScope
 import io.legado.app.help.deleteOrphanAtomicWriteTempFiles
 import io.legado.app.model.ActiveReadBookRegistry
 import io.legado.app.model.fileBook.FileBook
+import io.legado.app.model.webBook.WebBook
 import io.legado.app.utils.MD5Utils
 import io.legado.app.utils.StringUtils
 import io.legado.app.utils.concurrent.newConcurrentMap
@@ -57,12 +58,46 @@ object BookHelpShared {
     /** 漫画图片缓存总大小上限 512MB (对照 app 端 `BookHelp.clearInvalidCache`)。 */
     const val MANGA_CACHE_MAX_SIZE: Long = 512L * 1024 * 1024
 
+    /** 歌词缓存后缀 (同一章节媒体旁以同基名存放)。 */
+    private const val lyricSuffix = "lrc"
+
+    /**
+     * 章节媒体本体缓存后缀白名单: 音频 + 对外申报的视频格式 (m3u8 是清单, 不缓存)。
+     *
+     * 线上音视频书手动下载只缓存白名单内的单体媒体; 地址取不到后缀或不在此列都不缓存,
+     * 后缀按实际地址后缀归一为小写 (缓存文件名与判定共用同一份小写口径)。
+     */
+    val chapterMediaSuffixes: List<String> =
+        listOf("mp3", "m4a", "aac", "flac", "wav") +
+            AppPattern.videoFileTypes.map { it.first }.filter { it != "m3u8" }
+
+    /** 章节缓存 (媒体本体 + 歌词) 的后缀集合: 单章删除与目录迁移/孤儿清理共用同一份。 */
+    val chapterCacheSuffixes: Set<String> = (chapterMediaSuffixes + lyricSuffix).toSet()
+
+    /** 章节媒体/歌词缓存适用的书: 线上音视频书 (本地媒体引用源文件, 不缓存)。 */
+    fun isChapterMediaBook(book: Book): Boolean =
+        !book.isLocal && (book.isAudio || book.isVideo)
+
+    /**
+     * 媒体地址后缀命中白名单时返回归一为小写的缓存后缀; 其余 (含 m3u8 清单) 返回 null。
+     *
+     * 缓存文件名的后缀只能是这个小写值: 存在判定与单章删除都按它算文件名。
+     */
+    fun mediaCacheSuffix(suffix: String): String? =
+        suffix.removePrefix(".").lowercase().takeIf { chapterMediaSuffixes.contains(it) }
+
+    /** 章节媒体本体缓存文件名; 后缀不在白名单时返回 null (不缓存)。 */
+    fun chapterMediaFileName(chapter: BookChapter, mediaSuffix: String): String? =
+        mediaCacheSuffix(mediaSuffix)?.let { chapter.getFileName(it) }
+
     /**
      * 清除指定书籍的章节/图片缓存 (对照原版 `BookInfoViewModel.clearCache`)。
      *
      * 删缓存目录后, 若其中有书正在阅读则丢弃它的内存章节 —— 只删盘不清内存的话,
      * 阅读页仍拿旧正文渲染 (原版 `if (ReadBook.book?.bookUrl == book.bookUrl)
      * ReadBook.clearTextChapter()`)。调用方负责 toast 与 IO 调度。
+     *
+     * 清理不取消在途正文装载; 在途装载在清理后完成会重新生成缓存。
      */
     fun clearBookCache(books: List<Book>) {
         val storage = BookStorageProviders.get()
@@ -255,18 +290,10 @@ object BookHelpShared {
         removeSameTitleCacheRegistry[book.name + book.origin]
             ?.contains(chapter.getFileName("nr")) == true
 
-    /**
-     * 保存章节正文并通知阅读页 (对照 app 端 `BookHelp.saveContent`)。
-     *
-     * 失败只记日志不抛出, 与 app 端一致。
-     */
+    /** 保存章节正文并通知阅读页 (对照 app 端 `BookHelp.saveContent`)。 */
     fun saveContent(book: Book, chapter: BookChapter, content: String) {
-        try {
-            BookStorageProviders.get().saveText(book, chapter, content)
-            postEvent(EventBus.SAVE_CONTENT, Pair(book, chapter))
-        } catch (e: Exception) {
-            AppLog.put("保存正文失败 ${book.name} ${chapter.title}", e)
-        }
+        BookStorageProviders.get().saveText(book, chapter, content)
+        postEvent(EventBus.SAVE_CONTENT, Pair(book, chapter))
     }
 
     /**
@@ -292,6 +319,44 @@ object BookHelpShared {
     }
 
     /**
+     * 读取章节正文的共享数据层 suspend 入口 (普通/刷新共用): IO 由本层切换, 页面/业务层
+     * 不自行读文件。既有同步 [getContent] 与非 RSS 调用方读策略不变。
+     *
+     * - 普通 ([refresh] = false): 先走既有 [getContent] 缓存读取链, 命中直接返回;
+     * - 未命中/刷新: 走既有 [WebBook.getContentAwait] 规则解析与落盘链 (needSave = true);
+     *   分页正文解析需要下一章地址, 由调用方经 [nextUrlProvider] 提供 (当次目录快照取
+     *   当前章 index+1 的原始地址, 末章返回 null 为真业务边界); 本地目录缺失时提供函数
+     *   自行按既有目录链回源, 只在缓存未命中/强刷时才会被调用, 缓存命中不触网。
+     *
+     * 刷新 ([refresh] = true): 调用方传入的 [book] 应为本请求隔离副本; 本入口用既有单章删除
+     * 能力清当前篇正文缓存后重新获取 (目录响应复用的清理由调用方在副本上先行处理)。
+     * 获取失败照常抛出 (调用方既有错误通道)。
+     */
+    suspend fun getContentAwait(
+        bookSource: BookSource,
+        book: Book,
+        chapter: BookChapter,
+        refresh: Boolean = false,
+        nextUrlProvider: suspend () -> String? = { null },
+    ): String {
+        return withContext(IoDispatcher) {
+            if (refresh) {
+                // 刷新: 先清当前篇正文缓存 (既有单章删除能力), 重新获取解析
+                BookStorageProviders.get().delContent(book, chapter)
+            } else {
+                val cached = getContent(book, chapter)
+                if (cached != null) return@withContext cached
+            }
+            WebBook.getContentAwait(
+                bookSource = bookSource,
+                book = book,
+                bookChapter = chapter,
+                nextChapterUrl = nextUrlProvider(),
+            )
+        }
+    }
+
+    /**
      * 在线 txt 章节字数统计并写库 (对照 app 端 `BookHelp.saveText` 后半段)。
      *
      * 用 [runBlockingInScope]: Room KMP 禁止非 suspend 查询, 而调用方 saveText
@@ -311,9 +376,33 @@ object BookHelpShared {
         book.isLocalTxt ||
             (bookChapter.isVolume && bookChapter.url.startsWith(bookChapter.title))
 
-    /** getChapterFiles 前置分支: 本地 txt / 视频 / 音频书无章节缓存文件 (对照 app 端 BookHelp.getChapterFiles)。 */
+    /**
+     * getChapterFiles 前置分支: 本地 txt / 视频 / 音频书无章节缓存文件。
+     *
+     * 只对本地书短路: 在线音视频书的章节媒体/歌词缓存就在缓存目录顶层 (目录刷新时需要
+     * 列出它们做迁移与孤儿清理)。
+     */
     fun shouldSkipChapterFiles(book: Book): Boolean =
-        book.isLocalTxt || book.isVideo || book.isAudio
+        book.isLocal && (book.isLocalTxt || book.isVideo || book.isAudio)
+
+    /**
+     * 章节媒体本体已缓存 (白名单后缀 + 同章节 base name); 歌词单独不算已缓存。
+     *
+     * 只对线上音视频书生效, 其他书恒为 false (正文缓存判定不受影响)。
+     */
+    fun hasChapterMediaCache(book: Book, chapter: BookChapter): Boolean {
+        if (!isChapterMediaBook(book)) return false
+        val storage = BookStorageProviders.get()
+        return chapterMediaSuffixes.any { storage.hasCacheFile(book, chapter.getFileName(it)) }
+    }
+
+    /** 删除单章缓存: 正文 + (线上音视频书) 媒体本体与歌词; 源文件/封面不在此列。 */
+    fun delChapterCache(book: Book, chapter: BookChapter) {
+        val storage = BookStorageProviders.get()
+        storage.deleteCacheFile(book, chapter.getFileName())
+        if (!isChapterMediaBook(book)) return
+        chapterCacheSuffixes.forEach { storage.deleteCacheFile(book, chapter.getFileName(it)) }
+    }
 
     /** updateCacheFolder 前置比较: getFolderNameNoCache 相同则无需重命名 (对照 app 端 BookHelp.updateCacheFolder)。 */
     fun shouldUpdateCacheFolder(oldBook: Book, newBook: Book): Boolean =

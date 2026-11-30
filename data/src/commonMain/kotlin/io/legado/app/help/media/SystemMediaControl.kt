@@ -125,7 +125,6 @@ object SystemMediaControl {
      * 且 `ignoreAudioFocus` 时连系统焦点都不申请。
      */
     private val audioFocusHandler = AudioFocusHandler(
-        logTag = "Media",
         isPaused = { !isPlaying },
         // abandonFocus=true (永久丢失) 时顺带归还平台焦点/停音频会话, 对照 Android 的
         // `pauseSession(abandonFocus = true)`; 短暂丢失保留焦点以便 gain 后自动续播
@@ -196,7 +195,7 @@ object SystemMediaControl {
         val isPlaying = status == Status.PLAY
         val book = AudioPlayShared.book
         val lyric = publishedLyric
-        val chapterTitle = AudioPlayShared.durChapter?.title ?: ""
+        val chapterTitle = AudioPlayShared.durChapter?.title ?: AudioPlayShared.directTitle.orEmpty()
         sink?.sync(
             NowPlayingInfo(
                 // 开了车载歌词时标题就是当前歌词行 (车机/锁屏只有这一个文本通道),

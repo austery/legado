@@ -8,7 +8,7 @@ import io.legado.app.data.entities.BaseSource
 import io.legado.app.data.entities.Book
 import io.legado.app.exception.NoStackTraceException
 import io.legado.app.help.storage.BackupFileOps
-import io.legado.app.help.writeBytesAtomically
+import io.legado.app.help.copyToFileAtomically
 import io.legado.app.exception.SecurityException
 import io.legado.app.help.book.BookStorageProviders
 import io.legado.app.help.book.LocalBookLocators
@@ -67,6 +67,11 @@ class NativeFileBookAccessor : FileBookAccessor {
         return "$coversDir/${MD5Utils.md5Encode16(bookUrl)}.jpg"
     }
 
+    /** 保存文件名 → 确定性落点引用 (写前判重; 保存目录未设置时返回 null)。 */
+    override fun bookFileRef(fileName: String): String? = runCatching {
+        "file://" + File(bookSaveDir() + "/" + fileName).absolutePath
+    }.getOrNull()
+
     override fun getHandler(book: Book): BaseFileBook {
         // 逐字对齐 app 端 FileBookAccessorImpl.getHandler (即 archive 原版 Book.getHandler):
         // isPdf -> PdfFileShared (共享骨架, 渲染后端经 PdfRenderProviders 注册) / isEpub -> EpubFile /
@@ -81,6 +86,38 @@ class NativeFileBookAccessor : FileBookAccessor {
             book.isLocal && (originName.endsWith(".cbz") || originName.endsWith(".zip") && book.isImage) -> CbzFile
             else -> TextFile
         }
+    }
+
+    /**
+     * 目录书章节遍历: 列本地目录一级子项。
+     *
+     * 目录引用可能是裸路径或 `file://` 引用 (子目录引用由本方法给出), 统一经 [resolveLocalFile]
+     * 解析; 子项引用统一为 `file://` + 绝对路径 (与章节地址同形态, 播放器可直接使用)。
+     */
+    override fun listDirChildren(dirRef: String): List<DirEntry>? {
+        val dir = resolveLocalFile(dirRef)
+        if (!dir.isDirectory) return null
+        return dir.listFiles()?.map { child ->
+            DirEntry(
+                name = child.name,
+                isDir = child.isDirectory,
+                ref = "file://" + child.absolutePath,
+                size = if (child.isDirectory) 0L else child.length(),
+                lastModified = child.lastModified(),
+            )
+        }
+    }
+
+    override fun openLocalFileRef(ref: String): InputStream? =
+        runCatching { resolveLocalFile(ref).inputStream() }.getOrNull()
+
+    override fun findSidecarRef(mediaRef: String, suffix: String): String? {
+        val media = resolveLocalFile(mediaRef)
+        val sibling = File(
+            media.parentFile ?: return null,
+            "${media.name.substringBeforeLast('.')}.$suffix",
+        )
+        return sibling.takeIf { it.isFile }?.let { "file://" + it.absolutePath }
     }
 
     // 本端读文件不走网络: 没有可归属失败回退的远端下载/解包, [parent] 不收 (签名与接口一致)
@@ -254,8 +291,7 @@ class NativeFileBookAccessor : FileBookAccessor {
      *
      * native 端无 SAF: 交给既有的 [WebDav.downloadTo] (savedPath, replaceExisting)
      * 边下边写有效书籍保存目录下的 `{fileName}` (用户在"书籍保存位置"选定),
-     * 不再经 [saveBookFile] (inputStream 重载) 的 `readFully()` 把整份文件读进内存 ——
-     * 峰值内存与文件大小无关。
+     * 不经中间字节数组中转 —— 峰值内存与文件大小无关。
      *
      * replaceExisting=true: 保持 [saveBookFile] (inputStream 重载) 的覆盖写语义
      * (downloadTo 在 replaceExisting=false 且文件已存在时直接返回, 不覆盖)。
@@ -332,13 +368,10 @@ class NativeFileBookAccessor : FileBookAccessor {
                     addSuppressed(e)
                 }
             }
-            // 进入物化前核父资格, 并在读完每一块后继续核: 撤销不必等整份读完
+            // 进入物化前核父资格; 之后每块写前由共享整份写入契约继续核, 撤销不必等整份写完
             parent?.ensureActive()
-            val bytes = inputStream.readFully(parent)
-            // 整份临时件就位后再替换正式名 (替换前由原语再核一次父): 写途中失败保留旧完整内容
-            if (!writeBytesAtomically(file.path, bytes, parent)) {
-                throw NoStackTraceException("写入书籍文件失败: ${file.path}")
-            }
+            // 分块写同目录临时件再原子改名: 失败按原异常类型抛出, 不伪装成别的失败类型
+            copyToFileAtomically(file.path, inputStream, parent)
             "file://" + file.absolutePath
         } finally {
             inputStream.close()
@@ -370,7 +403,7 @@ class NativeFileBookAccessor : FileBookAccessor {
     }
 
     /** 把 [ByteArray] 包装为 [RangedSource] (供 RemoteZipCore 就地解析内存 zip)。 */
-    private fun bytesRangedSource(bytes: ByteArray) = RangedSource { offset, length, _ ->
+    private fun bytesRangedSource(bytes: ByteArray) = RangedSource { offset, length, _, _ ->
         val start = offset.toInt().coerceAtLeast(0)
         val end = (start + length).coerceAtMost(bytes.size)
         if (start >= end) ByteArray(0) else bytes.copyOfRange(start, end)
@@ -378,28 +411,6 @@ class NativeFileBookAccessor : FileBookAccessor {
 
 }
 
-/**
- * 读尽 [InputStream] 全部字节 (expect InputStream 无 readBytes, 手写累积)。
- *
- * [parent] 非空时每块前核资格: 真实父门贯通物化准备循环, 取消不必等整份读完。
- */
-internal fun InputStream.readFully(parent: Job? = null): ByteArray {
-    val chunks = mutableListOf<ByteArray>()
-    val buf = ByteArray(8192)
-    while (true) {
-        parent?.ensureActive()
-        val n = read(buf, 0, buf.size)
-        if (n <= 0) break
-        chunks.add(buf.copyOf(n))
-    }
-    val out = ByteArray(chunks.sumOf { it.size })
-    var off = 0
-    for (c in chunks) {
-        c.copyInto(out, off)
-        off += c.size
-    }
-    return out
-}
 
 /**
  * 压缩包子书回退: 子书文件读不到时按压缩包名找回原压缩包, 重新解压后打开同名书

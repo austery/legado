@@ -13,7 +13,7 @@ from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[2]
 # KMP upstream integrated in PR #100 (fa1f75a00219).
-INTEGRATED_UPSTREAM = '52519722d2ae5877012219ec43d6c115062bfd4f'
+INTEGRATED_UPSTREAM = '8c3e9417dfefd9a582bcec661eaf4d1ae4b19044'
 DOCUMENTS = frozenset({
     'README.md', 'English.md', 'AGENTS.md', 'docs/VALIDATION.md', 'docs/MAINTENANCE.md',
     'engine-ios/README.md', 'native-ios-app/README.md', 'scripts/path-c/README.md',

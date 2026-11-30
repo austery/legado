@@ -201,6 +201,8 @@ fun AudioPlayScreenContent(
     sidePanelSlot: @Composable (AudioPlaySidePanelKind) -> Unit = {},
     /** 点击左侧内容区空白处时回调 (右侧面板打开时点击外部关闭, 对话框语义; null=不监听)。 */
     onTapOutsideSidePanel: (() -> Unit)? = null,
+    /** 目录按钮是否显示 (外部直投音频无目录) */
+    showToc: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     // 宽屏面板动画: 滑入位移 + 左侧挤压同步 (E-Ink 一律 snap 无动画, 项目惯例)
@@ -397,6 +399,7 @@ fun AudioPlayScreenContent(
                 onNext = onNext,
                 onChangePlayMode = onChangePlayMode,
                 onOpenToc = onOpenToc,
+                showToc = showToc,
                 onSetTimer = onSetTimer,
                 onSetSpeed = onSetSpeed,
                 timerDialogSlot = timerDialogSlot,
@@ -510,21 +513,45 @@ private fun AudioPlayOverflowMenu(actions: AudioPlayOverflowActions) {
                 dismiss()
                 actions.onCopyAudioUrl()
             }
-            AudioOverflowItem("set_source_variable") {
-                dismiss()
-                actions.onSetSourceVariable()
+            if (!actions.isDirect) {
+                AudioOverflowItem("set_source_variable") {
+                    dismiss()
+                    actions.onSetSourceVariable()
+                }
+                AudioOverflowItem("set_book_variable") {
+                    dismiss()
+                    actions.onSetBookVariable()
+                }
+                AudioOverflowItem("edit_book_source") {
+                    dismiss()
+                    actions.onEditBookSource()
+                }
+                actions.onPickLrc?.let { pick ->
+                    AudioOverflowItem("audio_pick_lrc") {
+                        dismiss()
+                        pick()
+                    }
+                }
+                AudioOverflowItem("bookmark_add") {
+                    dismiss()
+                    actions.onAddBookmark()
+                }
             }
-            AudioOverflowItem("set_book_variable") {
-                dismiss()
-                actions.onSetBookVariable()
-            }
-            AudioOverflowItem("edit_book_source") {
-                dismiss()
-                actions.onEditBookSource()
-            }
-            AudioOverflowItem("bookmark_add") {
-                dismiss()
-                actions.onAddBookmark()
+            if (actions.showLyricOverlayToggle) {
+                DropdownMenuItem(onClick = { dismiss(); actions.onToggleLyricOverlay() }) {
+                    Text(
+                        rememberString("audio_lyric_overlay"),
+                        color = AppTheme.colors.primaryText,
+                        modifier = Modifier.weight(1f),
+                    )
+                    AppMenuCheckbox(checked = actions.lyricOverlayEnabled)
+                }
+                if (actions.onOpenLyricOverlayStyle != null) {
+                    AudioOverflowItem("audio_lyric_overlay_style") {
+                        dismiss()
+                        actions.onOpenLyricOverlayStyle.invoke()
+                    }
+                }
             }
             if (actions.showGlowToggle) {
                 DropdownMenuItem(onClick = { dismiss(); actions.onToggleGlow() }) {
@@ -725,6 +752,7 @@ private fun PlayMenu(
     onNext: () -> Unit,
     onChangePlayMode: () -> Unit,
     onOpenToc: () -> Unit,
+    showToc: Boolean = true,
     onSetTimer: (Int) -> Unit,
     onSetSpeed: (Float) -> Unit,
     timerDialogSlot: @Composable (initial: Int, onProgressChanged: (Int) -> Unit, onDismiss: () -> Unit) -> Unit,
@@ -811,10 +839,12 @@ private fun PlayMenu(
         ) { onChangePlayMode() }
         Spacer(Modifier.weight(1f))
         // 目录
-        PlayMenuButton(
-            iconKey = "ic_chapter_list",
-            contentDescription = stringResource(Res.string.chapter_list),
-        ) { onOpenToc() }
+        if (showToc) {
+            PlayMenuButton(
+                iconKey = "ic_chapter_list",
+                contentDescription = stringResource(Res.string.chapter_list),
+            ) { onOpenToc() }
+        }
     }
 }
 

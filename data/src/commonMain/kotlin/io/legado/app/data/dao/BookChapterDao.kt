@@ -23,6 +23,9 @@ interface BookChapterDao {
     @Query("select * from chapters where bookUrl = :bookUrl and `index` = :index")
     suspend fun getChapter(bookUrl: String, index: Int): BookChapter?
 
+    @Query("select * from chapters where bookUrl = :bookUrl and url = :url")
+    suspend fun getChapterByUrl(bookUrl: String, url: String): BookChapter?
+
     @Query("select * from chapters where bookUrl = :bookUrl and `index` = :index")
     fun flowChapter(bookUrl: String, index: Int): Flow<BookChapter?>
 
@@ -50,6 +53,9 @@ interface BookChapterDao {
 
     @Query("update chapters set title = :title where bookUrl = :bookUrl and url = :url")
     suspend fun upTitle(bookUrl: String, url: String, title: String)
+
+    @Query("update chapters set variable = :variable where bookUrl = :bookUrl and url = :url")
+    suspend fun upVariable(bookUrl: String, url: String, variable: String?)
 
     @Query("delete from chapters where bookUrl not in (select bookUrl from books where (type & ${io.legado.app.constant.BookType.notShelf}) == 0)")
     suspend fun deleteNotShelfBookChapters()
