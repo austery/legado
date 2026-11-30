@@ -33,7 +33,6 @@ import kotlin.concurrent.atomics.incrementAndFetch
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.atomicfu.atomic
 import kotlinx.coroutines.CoroutineScope
@@ -59,31 +58,7 @@ import org.jetbrains.compose.resources.getString
  * 由宿主在 Composition 时经 [BookInfoUiState.copy] 覆盖, 不走 dispatch。
  */
 @OptIn(ExperimentalAtomicApi::class)
-class BookInfoScreenModel(
-    initialBook: Book? = null,
-) : ScreenModel {
-
-    /**
-     * Publishes a loaded catalog to the current host navigator. The route binds it after each
-     * committed composition; a host rebuild replaces the navigator while this model survives.
-     * Main thread only.
-     */
-    private var catalogPublisher: ((Book, List<BookChapter>) -> Unit)? = null
-
-    /** Catalog loaded while no host was bound; the next binding publishes it. Main thread only. */
-    private var pendingCatalog: Pair<Book, List<BookChapter>>? = null
-
-    fun bindCatalogPublisher(publisher: (Book, List<BookChapter>) -> Unit) {
-        catalogPublisher = publisher
-        pendingCatalog?.let { (book, toc) ->
-            pendingCatalog = null
-            publisher(book, toc)
-        }
-    }
-
-    fun releaseCatalogPublisher(publisher: (Book, List<BookChapter>) -> Unit) {
-        if (catalogPublisher === publisher) catalogPublisher = null
-    }
+class BookInfoScreenModel(initialBook: Book? = null) : ScreenModel {
 
     private val appDb get() = AppDbProviders.get()
 
@@ -163,20 +138,6 @@ class BookInfoScreenModel(
      * 目录需求改由调用方挂起等真回执 (见 [io.legado.app.ui.root.ensureBookSaveDirSelected])。
      */
     val importStages = ImportStageOwner()
-
-    fun updateLoadedCatalog(book: Book, chapters: List<BookChapter>) {
-        val current = state.value.book ?: return
-        if (current.bookUrl == book.bookUrl && current.origin == book.origin) {
-            loadedChapterList = chapters
-        }
-    }
-
-    suspend fun acceptSourceReturn(book: Book, toc: List<BookChapter>) {
-        refreshingJob?.cancelAndJoin()
-        dispatch(BookInfoUiEvent.RefreshDone)
-        loadedChapterList = toc
-        dispatch(BookInfoUiEvent.ShowBook(book, lastedTitleOf(book)))
-    }
 
     fun upWaitDialog(show: Boolean, handle: WaitDialogHandle) {
         _waits.update { current ->
@@ -412,13 +373,7 @@ class BookInfoScreenModel(
 
     /** 加载完成后回填书籍与目录文案 (对照 Activity showBook + upLoading(false, chapterList))。 */
     private suspend fun upShowBook(book: Book, toc: List<BookChapter>, errorLoadToc: String) {
-        if (toc.isNotEmpty()) {
-            loadedChapterList = toc
-            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                val publisher = catalogPublisher
-                if (publisher != null) publisher(book, toc) else pendingCatalog = book to toc
-            }
-        }
+        if (toc.isNotEmpty()) loadedChapterList = toc
         val lasted = lastedTitleOf(book)
         dispatch(BookInfoUiEvent.ShowBook(book, lasted))
         dispatch(

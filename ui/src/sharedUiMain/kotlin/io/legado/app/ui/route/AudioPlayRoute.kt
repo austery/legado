@@ -29,8 +29,6 @@ import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.Bookmark
 import io.legado.app.help.IntentData
 import io.legado.app.help.book.delBookCore
-import io.legado.app.help.book.isAudio
-import io.legado.app.help.book.isNotShelf
 import io.legado.app.help.book.isLocal
 import io.legado.app.help.book.removeType
 import io.legado.app.help.config.AppConfigProviders
@@ -60,7 +58,6 @@ import io.legado.app.ui.compose.theme.AppTheme.DesignTokens
 import io.legado.app.ui.root.AppNavigator
 import io.legado.app.ui.root.AppOverlay
 import io.legado.app.ui.root.AppRoute
-import io.legado.app.ui.root.toReadRoute
 import io.legado.app.ui.root.toRouteRef
 import io.legado.app.ui.root.LocalSharedCoverBinding
 import io.legado.app.ui.root.PlatformCapabilityProviders
@@ -220,25 +217,7 @@ fun AudioPlayRoute(
     LaunchedEffect(Unit) {
         navigator.resultsFor(entry.id).collect { result ->
             when (result.key) {
-                RouteResults.BOOK_INFO -> when (val payload = result.payload) {
-                    is RouteResultPayload.ChangeSource -> {
-                        if (!AudioPlayShared.isCurrentSourceReturn(payload.audioSourceRevision)) {
-                            AudioPlayShared.book?.let { current ->
-                                screenModel.dispatch(AudioPlayUiEvent.UpdateBook(current))
-                                screenModel.dispatch(AudioPlayUiEvent.UpdateInShelf(!current.isNotShelf))
-                            }
-                            return@collect
-                        }
-                        if (!payload.book.isAudio) {
-                            AudioPlayShared.stop()
-                            navigator.replace(payload.book.toReadRoute())
-                        } else {
-                            AudioPlayShared.restoreSource(payload.book, payload.source, payload.toc, payload.audioSourceRevision)
-                            screenModel.dispatch(AudioPlayUiEvent.UpdateBook(payload.book))
-                            screenModel.dispatch(AudioPlayUiEvent.UpdateInShelf(!payload.book.isNotShelf))
-                        }
-                    }
-
+                RouteResults.BOOK_INFO -> when (result.payload) {
                     is RouteResultPayload.Deleted -> {
                         // 详情里删了这本书: 停止播放并退出音频页 (对齐视频页的删除透传)
                         AudioPlayShared.stop()
@@ -289,20 +268,16 @@ fun AudioPlayRoute(
     // 不放入书架时的移出确认 (本地书带"删除源文件"勾选, 与详情页下架共用同一套)
     var shelfDeleteRequest by remember { mutableStateOf<ShelfDeleteRequest?>(null) }
     // 移出完成: 退出音频页 (完成之后才出栈)
-    val exitAfterRemove: (Boolean?) -> Unit = { removed ->
-        // Platform deletion returns null on success; silent deletion returns true.
-        if (removed != false) {
-            AudioPlayShared.inBookshelf = false
-            navigator.pop()
-        }
+    val exitAfterRemove: (Boolean?) -> Unit = {
+        AudioPlayShared.inBookshelf = false
+        navigator.pop()
     }
     // 未入架临时书清理: 只移出记录, 不碰源文件
     val removeSilentlyAndExit: () -> Unit = {
         scope.launch(IoDispatcher) {
-            val removed = runCatching { AudioPlayShared.book?.delBookCore() }
+            runCatching { AudioPlayShared.book?.delBookCore() }
                 .onFailure { AppLog.put("移出书架失败\n${it.message}", it) }
-                .isSuccess
-            exitAfterRemove(removed)
+            exitAfterRemove(null)
         }
     }
     // 不放入书架: 本地书先按需选是否删源文件再移出; 网文没有源文件可选, 直接移出记录
@@ -450,7 +425,7 @@ fun AudioPlayRoute(
         // 点顶栏标题进书籍详情 (对照 app 端 AudioPlayActivity 的顶栏标题点击)
         onOpenBookInfo = {
             navigator.push(
-                AppRoute.BookInfo((AudioPlayShared.book ?: book).toRouteRef()),
+                AppRoute.BookInfo(book.toRouteRef()),
                 resultKey = RouteResults.BOOK_INFO,
             )
         },
@@ -528,7 +503,6 @@ fun AudioPlayRoute(
         sidePanelSlot = { kind ->
             when (kind) {
                 AudioPlaySidePanelKind.TOC -> TocContent(
-                    ownerEntryId = entry.id,
                     // 播放器现行书籍优先 (同换源弹窗口径): 换源后 route 快照的 bookUrl 已被删行,
                     // 按它查库只会空白; 进度/totalChapterNum 也停在进页时的旧值 (目录会被截断)
                     book = AudioPlayShared.book ?: book,
@@ -630,7 +604,6 @@ fun AudioPlayRoute(
     // adjustProgress; pos=0 → skipTo 重开), 关闭由宿主回调处理)
     if (showTocDialog) {
         TocDialogHost(
-            ownerEntryId = entry.id,
             // 同上: 播放器现行书籍优先, 不用进页时的 route 快照
             book = AudioPlayShared.book ?: book,
             navigator = navigator,

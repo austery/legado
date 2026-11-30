@@ -182,12 +182,7 @@ fun ReaderRoute(
 
     val screenModel = screenModelStore.getOrCreateTyped(entry) {
         // 电量/搜索入口由 acceptBinding 随宿主绑定注入, 模型构造期不需要 (也不再保留副本)
-        ReaderScreenModel(
-            onSourceChanged = { boundNavigator, previous, source, replacement, toc ->
-                boundNavigator.publishSourceChange(entry.id, previous,
-                    RouteResultPayload.ChangeSource(source, replacement, toc))
-            },
-        )
+        ReaderScreenModel()
     }
 
     // 菜单控制器: **纯构造** (工厂只建对象, 不起订阅); UI 记着它并直接渲染
@@ -1165,7 +1160,6 @@ fun ReaderRoute(
             val book = screenModel.currentBook
             if (book != null) {
                 TocDialogHost(
-                    ownerEntryId = entry.id,
                     book = book,
                     navigator = navigator,
                     onOpenChapter = { index, pos ->

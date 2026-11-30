@@ -192,7 +192,7 @@ class BookshelfAddViewModelShared(private val scope: CoroutineScope) {
             val origin = bookInfo["origin"]
             val bookUrl = bookInfo["bookUrl"]
             if (name.isEmpty() || appDb.bookDao.has(name, author)) return@forEach
-            // Missing-author identity is the original source and URL, before details can change it.
+            // FORK-PATCH(B67): Check the original source and URL before import can overwrite saved progress.
             if (author.isBlank() && origin != null && !bookUrl.isNullOrBlank()) {
                 val existing = appDb.bookDao.getBook(bookUrl)
                 if (existing != null) {
