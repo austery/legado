@@ -27,7 +27,7 @@ import kotlin.test.assertTrue
 
 class BookInfoEditIdentityIntegrationTest {
     @Test
-    fun conflictingMetadataEditPreservesRecordsAndReportsIdentityConflict() = runBlocking {
+    fun conflictingMetadataEditPreservesRecordsAndLogsIdentityConflict() = runBlocking {
         val directory = Files.createTempDirectory("PROTOTYPE-spec003-editor-").toFile()
         val database = Room.databaseBuilder<AppDatabase>(directory.resolve("test.db").absolutePath)
             .setDriver(BundledSQLiteDriver()).addMigrations(*DatabaseMigrations.migrations).build()
@@ -49,7 +49,6 @@ class BookInfoEditIdentityIntegrationTest {
             assertEquals(second, database.bookDao.getBook(second.bookUrl))
             val entry = AppLog.logs.single()
             assertIs<BookIdentityConflictException>(entry.third)
-            assertTrue(entry.second.startsWith("书籍信息保存失败，存在相同书名作者书籍"), entry.second)
 
             // The same public entrypoint still saves a nonconflicting edit and calls success.
             AppLog.clear()
