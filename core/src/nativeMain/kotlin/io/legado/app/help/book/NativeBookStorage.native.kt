@@ -6,6 +6,7 @@ import io.legado.app.data.entities.BookChapter
 import io.legado.app.help.storage.DataStorageProviders
 import io.legado.app.utils.File
 import kotlinx.coroutines.runBlocking
+import okio.Path.Companion.toPath
 
 /**
  * [BookStorage] iOS/鸿蒙 (Native target) 共用真实实现 (基于 [kotlin.io.File])。
@@ -92,7 +93,7 @@ class NativeBookStorage(
     override fun saveText(book: Book, chapter: BookChapter, text: String) {
         if (text.isEmpty()) return
         // FORK-PATCH(atomic-chapter-write): Verify the staged and published chapter bytes.
-        AtomicChapterWriter.write(resolveChapterFile(book, chapter), text)
+        AtomicChapterWriter().write(resolveChapterFile(book, chapter).toPath(), text)
     }
 
     override fun getContent(book: Book, chapter: BookChapter): String? {
