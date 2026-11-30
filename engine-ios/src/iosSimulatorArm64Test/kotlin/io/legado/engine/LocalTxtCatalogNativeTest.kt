@@ -3,11 +3,13 @@ package io.legado.engine
 import androidx.room3.Room
 import androidx.sqlite.driver.NativeSQLiteDriver
 import androidx.sqlite.execSQL
+import io.legado.app.constant.BookType
 import io.legado.app.data.*
-import io.legado.app.data.dao.NativeLocalTxt
+import io.legado.app.data.dao.NativeLocalBookPolicies
 import io.legado.app.data.dao.NativeShelfEntry
 import io.legado.app.data.dao.NativeShelfException
 import io.legado.app.data.entities.Book
+import io.legado.app.data.entities.BookChapter
 import io.legado.app.data.entities.TxtTocRule
 import io.legado.app.help.book.LocalBookLocator
 import io.legado.app.help.book.LocalBookLocators
@@ -56,6 +58,7 @@ class LocalTxtCatalogNativeTest {
         val previousDirs = runCatching { AppFilesDirs.get() }.getOrNull()
         val previousFiles = runCatching { FileBookProviders.get() }.getOrNull()
         val previousLocator = runCatching { LocalBookLocators.get() }.getOrNull()
+        val previousPolicy = NativeLocalBookPolicies.get()
         try {
             AppDatabaseProviders.register(object : AppDatabaseProvider { override val appDb = db })
             AppDbProviders.register(NativeAppDbAccessor())
@@ -66,7 +69,7 @@ class LocalTxtCatalogNativeTest {
                 override val externalCacheDir: String? = null
             })
             FileBookProviders.register(NativeFileBookAccessor())
-            LocalBookLocators.register(LocalTxtLocator(NativeLocalBookLocator()))
+            EngineHost.registerLocalBookProviders(NativeLocalBookLocator())
             RuleRegexes.register(IosRuleRegex)
             db.txtTocRuleDao.insert(TxtTocRule(id = 1, name = "test", rule = "^第.{1,9}[章卷].{0,30}$", serialNumber = 0))
             check { name, text ->
@@ -79,6 +82,7 @@ class LocalTxtCatalogNativeTest {
             if (previousDb != null) AppDatabaseProviders.register(previousDb) else AppDatabaseProviders.reset()
             if (previousAccessor != null) AppDbProviders.register(previousAccessor) else AppDbProviders.unregister()
             if (previousDirs != null) AppFilesDirs.register(previousDirs) else AppFilesDirs.reset()
+            NativeLocalBookPolicies.register(previousPolicy)
             LocalBookLocators.register(previousLocator ?: object : LocalBookLocator {
                 override fun getLocalPath(book: Book): String? = error("LocalBookLocators not registered")
                 override fun getReadableFileRef(book: Book): String? = error("LocalBookLocators not registered")
@@ -111,6 +115,38 @@ class LocalTxtCatalogNativeTest {
     }
 
     @Test
+    fun registeredEngineOpensAnExistingTxtRowAndCopy() = withImporter {
+        val digest = "fa251ae7e6ea57674272294bc0b732f9c66d749fc9b4e898a23dad0c4580a07b"
+        val identity = "native-txt://$digest/book.txt"
+        val body = "Legacy body.\n"
+        val book = Book(bookUrl = identity, origin = identity, originName = "Legacy.txt", name = "Legacy",
+            type = BookType.local or BookType.text, charset = "UTF-8", totalChapterNum = 1)
+        val chapter = BookChapter(bookUrl = identity, url = "ae645eb5634f137d", index = 0,
+            title = "Chapter 1", start = 0L, end = body.encodeToByteArray().size.toLong())
+
+        // Seed the old storage layout directly, without the adapter's identity or import helpers.
+        val path = AppFilesDirs.get().filesDir.toPath() / "books" / "native-txt" / digest / "book.txt"
+        val fs = FileSystem.SYSTEM
+        fs.createDirectories(requireNotNull(path.parent))
+        fs.write(path) { writeUtf8(body) }
+        val db = AppDatabaseProviders.get().appDb
+        db.bookDao.insert(book)
+        db.bookChapterDao.insert(chapter)
+
+        val shelf = db.nativeShelfDao
+        assertEquals(listOf(book), shelf.listBooks())
+        val opened = shelf.openBook(identity, identity)
+        assertEquals(book, opened.book)
+        assertEquals(listOf(chapter), opened.chapters)
+        assertEquals(path.toString(), LocalBookLocators.get().getLocalPath(opened.book))
+        assertEquals(path.toString(), LocalBookLocators.get().getReadableFileRef(opened.book))
+        assertEquals(chapter.end, LocalTxtBook.verify(opened.book))
+        assertEquals(body, LocalTxtBook.readChapter(opened.book, opened.chapters.single()))
+        assertEquals(book, db.bookDao.getBook(identity))
+        assertEquals(listOf(chapter), db.bookChapterDao.getChapterList(identity))
+    }
+
+    @Test
     fun oldVolumeFlagsRepairAtomicallyFromTheOwnedCopy() = withImporter { import ->
         val admitted = import("legacy.txt", "第一章 开始\nFirst body.\n第二卷 空卷\n\n第三章 继续\nThird body.\n第四章 结束\nFourth body.\n")
         val database = AppDatabaseProviders.get().appDb
@@ -126,11 +162,11 @@ class LocalTxtCatalogNativeTest {
         assertEquals(3, legacy.chapters.count { it.isVolume })
 
         val fs = FileSystem.SYSTEM
-        val owned = NativeLocalTxt.path(legacy.book).toPath()
+        val owned = LocalTxtBook.path(legacy.book).toPath()
         val held = owned.parent!! / "temporarily-held.txt"
         fs.atomicMove(owned, held)
         try {
-            assertFailsWith<CacheUnavailable> { LocalTxtImport.repairStoredCatalog(legacy) }
+            assertFailsWith<CacheUnavailable> { LocalTxtBook.repairStoredCatalog(legacy) }
             assertEquals(legacy.chapters, dao.openBook(identity, identity).chapters)
         } finally {
             fs.atomicMove(held, owned)
@@ -146,15 +182,15 @@ class LocalTxtCatalogNativeTest {
                 "WHEN NEW.title = '第三章 继续' BEGIN SELECT RAISE(ABORT, 'Synthetic repair failure'); END")
         }
         try {
-            assertFailsWith<ShelfStorageFailure> { LocalTxtImport.repairStoredCatalog(legacy) }
+            assertFailsWith<ShelfStorageFailure> { LocalTxtBook.repairStoredCatalog(legacy) }
             assertEquals(legacy.chapters, dao.openBook(identity, identity).chapters)
         } finally {
             NativeSQLiteDriver().open(path).use { it.execSQL("DROP TRIGGER reject_second_repair") }
         }
 
-        val corrected = LocalTxtImport.repairStoredCatalog(legacy)
+        val corrected = LocalTxtBook.repairStoredCatalog(legacy)
         assertEquals(admitted.chapters, corrected.chapters)
         assertEquals(corrected.chapters, dao.openBook(identity, identity).chapters)
-        assertEquals(corrected.chapters, LocalTxtImport.repairStoredCatalog(corrected).chapters)
+        assertEquals(corrected.chapters, LocalTxtBook.repairStoredCatalog(corrected).chapters)
     }
 }

@@ -280,14 +280,14 @@ abstract class NativeShelfDao {
     protected abstract suspend fun storedBooks(): List<Book>
 
     open suspend fun listBooks(): List<Book> = storedBooks().filter {
-        it.type and BookType.local == 0 || NativeLocalTxt.owns(it)
+        it.type and BookType.local == 0 || NativeLocalBookPolicies.get().owns(it)
     }
 
     @Transaction
     open suspend fun admitLocalTxt(candidate: Book, catalog: List<BookChapter>): NativeShelfEntry {
-        require(NativeLocalTxt.owns(candidate)) { "Only an app-owned TXT copy can be admitted" }
+        require(NativeLocalBookPolicies.get().owns(candidate)) { "Only an app-owned TXT copy can be admitted" }
         findBook(candidate.bookUrl)?.let {
-            require(NativeLocalTxt.owns(it)) { "Local identity conflicts with an existing book" }
+            require(NativeLocalBookPolicies.get().owns(it)) { "Local identity conflicts with an existing book" }
             return reuse(it)
         }
         require(catalog.isNotEmpty() && catalog.withIndex().all { (index, chapter) ->
@@ -306,7 +306,7 @@ abstract class NativeShelfDao {
     open suspend fun correctLocalTxtVolumeFlags(bookUrl: String, observed: List<BookChapter>,
         readableIds: Set<String>): NativeShelfEntry {
         val current = openBook(bookUrl, bookUrl)
-        require(NativeLocalTxt.owns(current.book)) { "Only an app-owned TXT catalog can be corrected" }
+        require(NativeLocalBookPolicies.get().owns(current.book)) { "Only an app-owned TXT catalog can be corrected" }
         val flagged = current.chapters.filter { it.isVolume && it.url in readableIds }
         if (current.chapters != observed || flagged.size != readableIds.size) {
             throw NativeShelfException(NativeShelfFailure.INVALID_INPUT, "Stored TXT catalog changed; open the book again")
@@ -385,7 +385,7 @@ abstract class NativeShelfDao {
     }
 
     private fun requireTextBook(book: Book) {
-        if (book.type and BookType.text == 0 || (book.type and BookType.local != 0 && !NativeLocalTxt.owns(book)) ||
+        if (book.type and BookType.text == 0 || (book.type and BookType.local != 0 && !NativeLocalBookPolicies.get().owns(book)) ||
             book.origin == BookType.localTag || book.origin.startsWith(BookType.webDavTag)) {
             throw NativeShelfException(NativeShelfFailure.UNSUPPORTED_BOOK, "Only source-backed text books and app-owned TXT copies belong to this shelf")
         }
