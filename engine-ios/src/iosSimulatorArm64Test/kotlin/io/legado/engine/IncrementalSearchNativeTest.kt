@@ -12,16 +12,23 @@ import io.legado.app.data.DatabaseMigrations
 import io.legado.app.data.NativeDatabaseDriver
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.atomicfu.atomic
 import io.legado.app.help.DefaultDataResourceProvider
 import io.legado.app.help.DefaultDataResourceProviders
 import io.legado.app.help.config.AppConfigAccessor
 import io.legado.app.help.config.AppConfigProviders
+import io.legado.app.help.http.BackstageWebViewFactory
+import io.legado.app.help.http.BackstageWebViewHandle
+import io.legado.app.help.http.BackstageWebViewProviders
+import io.legado.app.help.http.StrResponse
 import io.legado.app.data.AppDatabaseProviders
 import io.legado.app.data.NativeAppDatabaseProvider
 import io.legado.app.data.IosDatabaseDriver
 import io.legado.app.data.AppDatabaseProvider
+import kotlinx.serialization.json.JsonPrimitive
 import platform.Foundation.NSUUID
 import platform.Foundation.NSTemporaryDirectory
 import platform.Foundation.NSProcessInfo
@@ -417,6 +424,46 @@ class IncrementalSearchNativeTest {
         assertEquals(EngineErrorCode.TIMEOUT, timeout.failure?.code)
     }
 
+    @Test
+    fun singleSourceSearchDistinguishesSourceDeadlineFromCallerCancellation() = withFixture("deadline") { fixture ->
+        val previous = BackstageWebViewProviders.get()
+        val source = fixture.base + "/deadline"
+        val fixtureUrl = fixture.base + "/search/deadline?"
+        val sourceEntered = atomic(false)
+        BackstageWebViewProviders.register(object : BackstageWebViewFactory {
+            override fun create(url: String?, html: String?, encode: String?, tag: String?,
+                headerMap: Map<String, String>?, sourceRegex: String?, overrideUrlRegex: String?,
+                javaScript: String?, delayTime: Long): BackstageWebViewHandle {
+                if (url == null || !url.startsWith(fixtureUrl)) {
+                    return previous.create(url, html, encode, tag, headerMap,
+                        sourceRegex, overrideUrlRegex, javaScript, delayTime)
+                }
+                val expires = url.startsWith(fixtureUrl + "key=timeout&")
+                return object : BackstageWebViewHandle {
+                    override suspend fun getStrResponse(): StrResponse {
+                        // Trigger the coroutine deadline without racing an HTTP client timer.
+                        if (expires) withTimeout(20) { awaitCancellation() }
+                        sourceEntered.value = true
+                        awaitCancellation()
+                    }
+                }
+            }
+        })
+        try {
+            val timeout = awaitReply { fixture.engine.search(source, "timeout", 1, it) }
+            assertEquals(EngineErrorCode.TIMEOUT, assertNotNull(timeout as? EngineFailure).code)
+
+            val cancelled = awaitReply { completion ->
+                val request = fixture.engine.search(source, "cancel", 1, completion)
+                pumpUntil { sourceEntered.value }
+                request.cancel()
+            }
+            assertEquals(EngineErrorCode.CANCELLED, assertNotNull(cancelled as? EngineFailure).code)
+        } finally {
+            BackstageWebViewProviders.register(previous)
+        }
+    }
+
     private class Probe(val engine: ReaderEngine, query: String, sources: List<String>) {
         val updates = arrayListOf<SearchUpdate>()
         val failures = arrayListOf<EngineFailure>()
@@ -540,6 +587,8 @@ class IncrementalSearchNativeTest {
                 NSRunLoop.currentRunLoop.runUntilDate(NSDate.dateWithTimeIntervalSinceNow(0.01))
         }
         private fun sourceJson(base: String, kinds: List<String>): String = kinds.joinToString(prefix = "[", postfix = "]") { kind ->
+            val searchUrl = "$base/search/$kind?key={{key}}&page={{page}}" +
+                if (kind == "deadline") """, {"webView":true}""" else ""
             val nameRule = if (kind == "interaction")
                 "@js:java.startBrowser('https://fixture.invalid','Verify'); 'Shared work';" else "class.book@text"
             val chapterNameRule = when (kind) {
@@ -547,7 +596,7 @@ class IncrementalSearchNativeTest {
                 "manual-book-url" -> "text@js:if (result == 'New chapter') { book.bookUrl = book.bookUrl + '/changed'; } result;"
                 else -> "text"
             }
-            """{"bookSourceUrl":"$base/$kind","bookSourceName":"Search fixture $kind","bookSourceType":0,"enabled":true,"searchUrl":"$base/search/$kind?key={{key}}&page={{page}}","ruleSearch":{"bookList":"tag.article","name":"$nameRule","author":"class.author@text","bookUrl":"class.book@href","hasMoreRule":"result.indexOf('data-more=' + String.fromCharCode(34) + 'true') >= 0"},"ruleBookInfo":{"canReName":"true","name":"tag.h1@text","author":"class.author@text","intro":"class.intro@text","tocUrl":"class.toc@href"},"ruleToc":{"chapterList":"class.chapter","chapterName":"$chapterNameRule","chapterUrl":"href"},"ruleContent":{"content":"class.content@html"}}"""
+            """{"bookSourceUrl":"$base/$kind","bookSourceName":"Search fixture $kind","bookSourceType":0,"enabled":true,"searchUrl":${JsonPrimitive(searchUrl)},"ruleSearch":{"bookList":"tag.article","name":"$nameRule","author":"class.author@text","bookUrl":"class.book@href","hasMoreRule":"result.indexOf('data-more=' + String.fromCharCode(34) + 'true') >= 0"},"ruleBookInfo":{"canReName":"true","name":"tag.h1@text","author":"class.author@text","intro":"class.intro@text","tocUrl":"class.toc@href"},"ruleToc":{"chapterList":"class.chapter","chapterName":"$chapterNameRule","chapterUrl":"href"},"ruleContent":{"content":"class.content@html"}}"""
         }
     }
 }

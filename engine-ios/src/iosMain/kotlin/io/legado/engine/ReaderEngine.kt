@@ -973,7 +973,9 @@ class ReaderEngine {
                     if (serialized) EngineHost.gate.withLock { execute() } else execute()
                 }
             } catch (e: CancellationException) {
-                EngineFailure(EngineErrorCode.CANCELLED, "Request cancelled")
+                // A source deadline can expire while the caller's request is still active.
+                if (e is TimeoutCancellationException && operationJob.isActive) failure(e)
+                else EngineFailure(EngineErrorCode.CANCELLED, "Request cancelled")
             } catch (e: Exception) {
                 failure(e)
             }
