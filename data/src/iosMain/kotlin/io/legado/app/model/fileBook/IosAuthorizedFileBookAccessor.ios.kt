@@ -1,3 +1,5 @@
+@file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class)
+
 package io.legado.app.model.fileBook
 
 import io.legado.app.constant.AppLog
@@ -6,7 +8,7 @@ import io.legado.app.constant.DirUsage
 import io.legado.app.data.entities.BaseSource
 import io.legado.app.exception.NoStackTraceException
 import io.legado.app.help.storage.BackupFileOps
-import io.legado.app.help.writeBytesAtomically
+import io.legado.app.help.copyToFileAtomically
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookChapter
 import io.legado.app.help.book.effectiveBookSaveDir
@@ -15,17 +17,35 @@ import io.legado.app.lib.webdav.WebDav
 import io.legado.app.model.analyzeRule.AnalyzeUrlCore
 import io.legado.app.utils.File
 import io.legado.app.utils.InputStream
+import io.legado.app.utils.toInputStream
 import io.legado.app.utils.IosSecurityScopeLease
 import io.legado.app.utils.IosSecurityScopedStorage
 import io.legado.app.utils.atomicWriteTempPath
+import io.legado.app.utils.canonicalizeUri
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.currentCoroutineContext
 import okio.FileSystem
 import okio.Path.Companion.toPath
+import platform.AVFoundation.AVAssetImageGenerator
+import platform.AVFoundation.AVMetadataCommonKeyArtwork
+import platform.AVFoundation.AVMetadataItem
+import platform.AVFoundation.AVMetadataKeySpaceCommon
+import platform.AVFoundation.AVURLAsset
+import platform.AVFoundation.commonMetadata
+import platform.AVFoundation.dataValue
+import platform.AVFoundation.metadataItemsFromArray
+import platform.CoreMedia.CMTimeMake
 import platform.Foundation.NSFileCoordinatorWritingForDeleting
 import platform.Foundation.NSFileCoordinatorWritingForReplacing
 import platform.Foundation.NSFileManager
+import platform.Foundation.NSURL
+import platform.Foundation.writeToFile
+import platform.UIKit.UIImage
+import platform.UIKit.UIImageJPEGRepresentation
+
+/** AVURLAsset options 的 HTTP headers key (非公开常量, 与 [io.legado.app.model.IosAudioPlayCommander] 同一注入方式) */
+private const val AV_HTTP_HEADER_FIELDS_KEY = "AVURLAssetHTTPHeaderFieldsKey"
 
 /**
  * iOS [FileBookAccessor] 授权装饰器: 本地书的文件访问包一层 security-scoped 授权租约,
@@ -100,6 +120,92 @@ class IosAuthorizedFileBookAccessor(
         val path = localPath(book) ?: return delegate.getHandler(book)
         // 解析器内部读文件: 租约覆盖整个解析调用, 返回即释放
         return LeasedFileBook(delegate.getHandler(book), path)
+    }
+
+    /** 目录列举与目录书读取: 目录可能在应用容器外, 整次列举/打开包一层 BookTree 租约。 */
+    override fun listDirChildren(dirRef: String): List<DirEntry>? {
+        val path = delegate.resolveLocalFile(dirRef).path
+        return IosSecurityScopedStorage.withAccess(path, DirUsage.BookTree) { scopedPath ->
+            delegate.listDirChildren("file://" + scopedPath)
+        }
+    }
+
+    override fun openLocalFileRef(ref: String): InputStream? {
+        val path = delegate.resolveLocalFile(ref).path
+        val lease = IosSecurityScopedStorage.acquireLease(path, DirUsage.BookTree)
+        val stream = try {
+            IosSecurityScopedStorage.withAccess(path, DirUsage.BookTree) { scopedPath ->
+                delegate.openLocalFileRef("file://" + scopedPath)
+            }
+        } catch (e: Throwable) {
+            lease.close()
+            throw e
+        }
+        // 流由调用方消费: 租约随流 close 释放 (与 getBookInputStream 同契约)
+        return stream?.let { LeaseHoldingInputStream(it, lease) } ?: run {
+            lease.close()
+            null
+        }
+    }
+
+    /**
+     * 媒体封面: 内嵌封面优先 (音频/视频都可能带), 无内嵌时取视频首帧; 取到即写成封面缓存。
+     * 取不到图返回 false, 界面回落默认封面。
+     */
+    override fun extractMediaCover(fileRef: String, destPath: String): Boolean {
+        val path = delegate.resolveLocalFile(fileRef).path
+        return IosSecurityScopedStorage.withAccess(path, DirUsage.BookTree) { scopedPath ->
+            extractCover(AVURLAsset(NSURL.fileURLWithPath(scopedPath), null), destPath)
+        }
+    }
+
+    /**
+     * 远端媒体封面: 平台资产带请求头直接读远端地址 (与音频播放同一套头注入), 只拉元数据/首帧所需片段。
+     */
+    override fun extractRemoteMediaCover(
+        url: String,
+        headers: Map<String, String>,
+        destPath: String,
+    ): Boolean {
+        val nsUrl = NSURL.URLWithString(url.canonicalizeUri()) ?: return false
+        val asset = AVURLAsset(
+            nsUrl,
+            mapOf<Any?, Any?>(AV_HTTP_HEADER_FIELDS_KEY to headers),
+        )
+        return extractCover(asset, destPath)
+    }
+
+    private fun extractCover(asset: AVURLAsset, destPath: String): Boolean = runCatching {
+        // 内嵌封面优先 (音频/视频都可能带)
+        val artwork = (AVMetadataItem.metadataItemsFromArray(
+            asset.commonMetadata, AVMetadataCommonKeyArtwork, AVMetadataKeySpaceCommon,
+        ).firstOrNull() as? AVMetadataItem)?.dataValue
+        if (artwork != null) {
+            File(destPath).parentFile?.mkdirs()
+            if (artwork.writeToFile(destPath, atomically = true)) return@runCatching true
+        }
+        // 无内嵌封面时取视频首帧 (音频没有视频轨, 取帧失败即无封面)
+        val generator = AVAssetImageGenerator(asset = asset)
+        generator.appliesPreferredTrackTransform = true
+        val frame = generator.copyCGImageAtTime(
+            requestedTime = CMTimeMake(value = 0, timescale = 1),
+            actualTime = null,
+            error = null,
+        ) ?: return@runCatching false
+        val jpeg = UIImageJPEGRepresentation(UIImage.imageWithCGImage(frame), 0.9)
+            ?: return@runCatching false
+        File(destPath).parentFile?.mkdirs()
+        jpeg.writeToFile(destPath, atomically = true)
+    }.getOrDefault(false)
+
+    override fun findSidecarRef(mediaRef: String, suffix: String): String? {
+        val mediaPath = delegate.resolveLocalFile(mediaRef).path
+        val parentPath = File(mediaPath).parent ?: return null
+        val mediaName = File(mediaPath).name.substringBeforeLast('.')
+        return IosSecurityScopedStorage.withAccess(parentPath, DirUsage.BookTree) { scopedParent ->
+            val sibling = File(scopedParent, "$mediaName.$suffix")
+            sibling.takeIf { it.isFile }?.let { "file://" + it.path }
+        }
     }
 
     override fun importLocalFile(uriStr: String): Book {
@@ -217,16 +323,13 @@ class IosAuthorizedFileBookAccessor(
         fileName: String,
         parent: Job?,
     ): String {
-        // 父门与关闭都放进同一个保护范围: 已创建输入时也必须按保存入口的原契约关闭它
-        val bytes = try {
+        // 流在协调写入内分块写盘; 关闭归本入口 (保存入口的原契约: 返回/抛出前关闭输入)
+        return try {
             parent?.ensureActive()
-            inputStream.readFully(parent)
+            "file://" + writeSaveFile(fileName, inputStream, parent)
         } finally {
             inputStream.close()
         }
-        // 进入正式提交 (协调替换) 之前核真实父资格
-        parent?.ensureActive()
-        return "file://" + writeSaveFile(fileName, bytes, parent)
     }
 
     override suspend fun saveBookFile(
@@ -248,7 +351,7 @@ class IosAuthorizedFileBookAccessor(
             coroutineContext = currentCoroutineContext(),
         ).getByteArrayAwait()
         parent?.ensureActive()
-        return "file://" + writeSaveFile(fileName, bytes, parent)
+        return "file://" + writeSaveFile(fileName, bytes.toInputStream(), parent)
     }
 
     override suspend fun saveBookFileFromWebDav(webDav: WebDav, fileName: String): String {
@@ -308,9 +411,12 @@ class IosAuthorizedFileBookAccessor(
      *
      * 协调绑定真实父 ([IosSecurityScopedStorage.withAccessCaller] 的 caller): 等协调期间本请求
      * 被取消, 协调器对尚未起跑的写块 cancel() 不执行; 真起跑后的写触点再核一次父,
-     * 已撤销不得继续动正式件 ([writeBytesAtomically] 内部替换前还会再核同一父)。
+     * 已撤销不得继续动正式件。
+     *
+     * 落盘走共享整份写入契约 ([copyToFileAtomically]: 分块写同目录临时件 + 原子改名),
+     * 失败按原异常类型抛出, 不伪装成别的失败类型。
      */
-    private fun writeSaveFile(fileName: String, bytes: ByteArray, parent: Job?): String {
+    private fun writeSaveFile(fileName: String, input: InputStream, parent: Job?): String {
         val dir = requireBookSaveDir()
         return if (saveTargetExists(dir, fileName)) {
             IosSecurityScopedStorage.withAccessCaller(
@@ -319,9 +425,7 @@ class IosAuthorizedFileBookAccessor(
                 caller = parent,
             ) { coordinated ->
                 parent?.ensureActive()
-                if (!writeBytesAtomically(coordinated, bytes, parent)) {
-                    throw NoStackTraceException("写入书籍文件失败: $coordinated")
-                }
+                copyToFileAtomically(coordinated, input, parent)
                 coordinated
             }
         } else {
@@ -330,9 +434,7 @@ class IosAuthorizedFileBookAccessor(
             ) { coordinatedDir ->
                 val path = "$coordinatedDir/$fileName"
                 parent?.ensureActive()
-                if (!writeBytesAtomically(path, bytes, parent)) {
-                    throw NoStackTraceException("写入书籍文件失败: $path")
-                }
+                copyToFileAtomically(path, input, parent)
                 path
             }
         }

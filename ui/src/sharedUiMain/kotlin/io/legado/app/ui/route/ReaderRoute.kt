@@ -36,7 +36,10 @@ import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookProgress
 import io.legado.app.help.book.BookStorageProviders
+import io.legado.app.help.book.copyProgressFrom
 import io.legado.app.help.book.isLocal
+import io.legado.app.help.book.isRemoteVideo
+import io.legado.app.help.book.isMediaDirBook
 import io.legado.app.help.book.isNotShelf
 import io.legado.app.help.config.AppConfigProviders
 import io.legado.app.help.config.HelpVersion
@@ -115,6 +118,7 @@ import io.legado.app.ui.root.RouteResultPayload
 import io.legado.app.ui.root.RouteResults
 import io.legado.app.ui.root.ScreenModelStore
 import io.legado.app.ui.root.asBook
+import io.legado.app.ui.root.contentKey
 import io.legado.app.ui.root.toRouteRef
 import io.legado.app.ui.widget.dialog.HelpDialog
 import kotlinx.coroutines.launch
@@ -286,41 +290,21 @@ fun ReaderRoute(
     }
     // endregion
 
-    // 初始化书籍数据（对照 app 端 ReadBookViewModel.initData + applyBookmarkPosition）。
-    // 推迟到正文区实测后再装载：首排必用实测视口，杜绝 LayoutConfig.DEFAULT(720x1080)
-    // 先行排版 → 实测配置到达后再整章重排的「二次排版」（对照原版 initData 用
-    // Looper.myQueue().addIdleHandler 把 loadContent 推迟到视图测量完成后执行）。
-    // 按书身份只装载一次: 后续 textAreaSize 变化（窗口 resize）不重复 initBook,
-    // 单例页复用换成另一本书时重新装载。
-    // initBook 只做状态落位与装载登记 (整段跑在可取消任务内), 正文装载/本地文件检查/云进度
-    // 都在该任务里执行, 组合期的 UI 线程不做 DB/文件 IO。
-    // 已装载的书 (单例页复用可能把本页换成另一本书): 按书身份判定是否重新装载,
-    // 与原先的一次性标志等价 (窗口 resize 不重复装载), 但换书时能重新装载。
-    var loadedRef by remember { mutableStateOf<BookRef?>(null) }
-    LaunchedEffect(textAreaSize, route.book) {
-        if (textAreaSize == null) return@LaunchedEffect
-        if (loadedRef == route.book) return@LaunchedEffect
-        loadedRef = route.book
-        screenModel.initBook(
-            book,
-            route.chapterIndex,
-            route.chapterPos,
+    // 目标与定位一起交模型: 换内容/同内容新定位/同内容无定位由模型按冻结内容键分类,
+    // 定位统一在目标目录提交后才施加 (未就绪时只暂存最新一次)。
+    // textAreaSize 首次可用后才交: 首排必用实测视口 (杜绝默认视口先排版再整章重排);
+    // 门槛按可用性做 key, 窗口 resize 只改尺寸本身, 不重发目标/定位。
+    val contentKey = route.book.contentKey
+    val textAreaReady = textAreaSize != null
+    LaunchedEffect(contentKey, route.chapterIndex, route.chapterPos, textAreaReady) {
+        if (!textAreaReady) return@LaunchedEffect
+        screenModel.acceptRouteContent(
+            book = book,
+            key = contentKey,
+            chapterIndex = route.chapterIndex,
+            chapterPos = route.chapterPos,
             isSearchBook = route.book is BookRef.Search,
         )
-    }
-
-    // 单例页复用只换章节: 按新章节定位 (对照原版 onNewIntent → openChapter), 不重新装载书
-    val appliedTarget = remember {
-        mutableStateOf(route.book to (route.chapterIndex to route.chapterPos))
-    }
-    LaunchedEffect(route.book, route.chapterIndex, route.chapterPos) {
-        val target = route.book to (route.chapterIndex to route.chapterPos)
-        if (target == appliedTarget.value) return@LaunchedEffect
-        val previous = appliedTarget.value
-        appliedTarget.value = target
-        if (previous.first != target.first) return@LaunchedEffect
-        val index = target.second.first ?: return@LaunchedEffect
-        screenModel.openChapter(index, target.second.second)
     }
 
     // 界面状态按**当前菜单控制器实例**建立: 绑定换了就是新的一份, 不回用旧宿主的菜单状态
@@ -438,11 +422,11 @@ fun ReaderRoute(
     // 弹框/toast 文案在组合期预取 (onBack 非 @Composable 不能 stringResource)。
     val readAloudPauseText = stringResource(Res.string.read_aloud_pause)
     val currentBook by screenModel.viewModel.book.collectAsState()
-    // 取消入架时的移出确认 (本地书带"删除源文件"勾选, 与详情页下架共用同一套)
+    // 取消入架时的移出确认 (可删源本地书带勾选, 与详情页下架共用同一套)
     var shelfDeleteRequest by remember { mutableStateOf<ShelfDeleteRequest?>(null) }
-    // 取消入架: 本地书先按需选是否删源文件再移出; 网文没有源文件可选, 维持原版只移出记录
+    // 取消入架: 本地书先按需选是否删源文件再移出; 网文/远端视频书/目录书没有可删的本地源文件, 只移出记录
     val removeFromShelfAndExit: (Book) -> Unit = { target ->
-        if (target.isLocal) {
+        if (target.isLocal && !target.isRemoteVideo && !target.isMediaDirBook) {
             shelfDeleteRequest = startShelfDelete(target) { navigator.pop() }
         } else {
             screenModel.viewModel.removeFromBookshelf { navigator.pop() }
@@ -1162,7 +1146,7 @@ fun ReaderRoute(
                 TocDialogHost(
                     book = book,
                     navigator = navigator,
-                    onOpenChapter = { index, pos ->
+                    onOpenChapter = { _, index, pos, _ ->
                         closeDialog()
                         screenModel.openChapter(index, pos)
                     },
@@ -1248,7 +1232,7 @@ fun ReaderRoute(
                     onApply = {
                         closeDialog()
                         scope.launch {
-                            runCatching { AppDbProviders.get().bookDao.update(book) }
+                            runCatching { updateBookPreservingProgress(book) }
                             // 对照 app 端 book.save() + viewModel.initData: 落库后重装使模拟章节总数生效
                             screenModel.initBook(book, book.durChapterIndex)
                         }
@@ -1270,7 +1254,7 @@ fun ReaderRoute(
                         closeDialog()
                         book.config.imageStyle = imageStyle
                         scope.launch {
-                            runCatching { AppDbProviders.get().bookDao.update(book) }
+                            runCatching { updateBookPreservingProgress(book) }
                             // 图片样式影响 `ReadBook.pageAnim()` 的滚动→覆盖降级：切入 SINGLE 会降级，
                             // 从 SINGLE 切出会恢复滚动，两个方向都得重建翻页委托。原版只在
                             // `imageStyle == SINGLE` 时调 upPageAnim，切出时委托会停在覆盖不回滚动，此处不对齐。
@@ -1350,7 +1334,7 @@ fun ReaderRoute(
     }
     // endregion
 
-    // 移出书架确认框 (本地书带"删除源文件"勾选)
+    // 移出书架确认框 (可删源本地书带"删除源文件"勾选)
     ShelfDeleteConfirmDialog(
         request = shelfDeleteRequest,
         onConfirm = { target, deleteOriginal ->
@@ -1506,4 +1490,13 @@ private fun buildLayoutConfig(
         // 度量侧字体与 ReaderDrawStyle 的 loadReaderFontFamily 同一路径，避免度量/绘制不同字体
         textFontPath = config.textFont,
     )
+}
+
+/** 整行保存阅读器内的书籍配置时, 用同事务读到的最新进度覆盖内存快照的进度字段。 */
+private suspend fun updateBookPreservingProgress(book: Book) {
+    val appDb = AppDbProviders.get()
+    appDb.runInTransactionSuspending {
+        appDb.bookDao.getBook(book.bookUrl)?.let { book.copyProgressFrom(it) }
+        appDb.bookDao.update(book)
+    }
 }

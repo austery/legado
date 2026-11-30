@@ -66,11 +66,38 @@ abstract class BookDao {
     @Query("select * from books where originName = :fileName")
     abstract suspend fun getBookByFileName(fileName: String): Book?
 
+    /**
+     * 按文件名取书架书籍: 本地书的文件名 (originName), 或远程压缩包内的书
+     * (其 origin 是压缩包地址, 以压缩包文件名结尾)。与 [hasFile] 同一判据, 保证
+     * "显示为已上架"的条目总能取到对应的书。同名时优先文件名完全相等的。
+     *
+     * 比对前先剔掉 origin 末尾的属性尾巴 (`,{"serverID":N}`, 仅自定义服务器才有):
+     * 不剔的话“以包名结尾”在自定义服务器上永不命中, 已上架标记与点击全部失效。
+     *
+     * 尾名按字面相等比较, 且要求前一个字符是路径分隔符 (或整串就是该文件名):
+     * 模糊匹配会把文件名里的 `_`/`%` 当成通配符, 让 `test_1` 认领 `testA1`。
+     */
+    @Query(
+        """select * from books where type & ${BookType.local} > 0${' '}
+        and (originName = :fileName or (origin != '${BookType.localTag}' and
+        substr(substr(origin, 1, case when instr(origin, ',{') > 0 then instr(origin, ',{') - 1 else length(origin) end),
+        -length(:fileName)) = :fileName and
+        (length(substr(origin, 1, case when instr(origin, ',{') > 0 then instr(origin, ',{') - 1 else length(origin) end))
+        = length(:fileName) or substr(substr(origin, 1, case when instr(origin, ',{') > 0 then instr(origin, ',{') - 1 else length(origin) end),
+        -length(:fileName) - 1, 1) = '/')))
+        order by (originName = :fileName) desc limit 1"""
+    )
+    abstract suspend fun getBookByFile(fileName: String): Book?
+
     @Query("SELECT * FROM books WHERE bookUrl = :bookUrl")
     abstract suspend fun getBook(bookUrl: String): Book?
 
+    // FORK-PATCH(book-identity)
     @Query("SELECT * FROM books WHERE name = :name and author = :author")
     protected abstract suspend fun matchingBooks(name: String, author: String): List<Book>
+
+    internal suspend fun hasConflictingBook(name: String, author: String, bookUrl: String): Boolean =
+        matchingBooks(name, author).any { it.bookUrl != bookUrl }
 
     open suspend fun getBook(name: String, author: String): Book? =
         if (name.isBlank() || author.isBlank()) null else matchingBooks(name, author).singleOrNull()
@@ -122,11 +149,8 @@ abstract class BookDao {
 
     open suspend fun has(name: String, author: String): Boolean = getBook(name, author) != null
 
-    @Query(
-        """select exists(select 1 from books where type & ${BookType.local} > 0 
-        and (originName = :fileName or (origin != '${BookType.localTag}' and origin like '%' || :fileName)))"""
-    )
-    abstract suspend fun hasFile(fileName: String): Boolean
+    /** 书架上是否有该文件 ([getBookByFile] 同一判据, 保证显示与点击一致) */
+    open suspend fun hasFile(fileName: String): Boolean = getBookByFile(fileName) != null
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     protected abstract suspend fun insertRaw(book: Book)
@@ -180,6 +204,10 @@ abstract class BookDao {
     @Query("update books set durChapterIndex = :index, durChapterPos = :pos where bookUrl = :bookUrl")
     abstract suspend fun upDurChapter(bookUrl: String, index: Int, pos: Int)
 
+    /** 目录重扫后当前章按地址映射换了序号: 只 PATCH 序号, 标题随 [updateTocInfo] 一并写入。 */
+    @Query("update books set durChapterIndex = :index where bookUrl = :bookUrl")
+    abstract suspend fun upDurChapterIndex(bookUrl: String, index: Int)
+
     /**
      * 仅 PATCH 进度字段, 避免阅读/播放界面退出时的整行 update 冲掉后台
      * updateToc/refreshBookInfo 写入的最新元数据.
@@ -200,6 +228,28 @@ abstract class BookDao {
         durChapterTime: Long,
         durChapterTitle: String?
     )
+
+    /**
+     * 按已接纳章节地址 PATCH 进度: 章节行仍存在才更新, 序号直接取章节表的当前值.
+     * 不存在时不写任何字段, 调用方不得再按内存里的旧序号回退.
+     */
+    @Query(
+        """update books set
+            durChapterIndex = (select `index` from chapters where bookUrl = :bookUrl and url = :chapterUrl),
+            durChapterPos = :durChapterPos,
+            durChapterTime = :durChapterTime,
+            durChapterTitle = :durChapterTitle,
+            lastCheckCount = 0
+            where bookUrl = :bookUrl
+            and exists(select 1 from chapters where bookUrl = :bookUrl and url = :chapterUrl)"""
+    )
+    abstract suspend fun updateProgressByChapterUrl(
+        bookUrl: String,
+        chapterUrl: String,
+        durChapterPos: Int,
+        durChapterTime: Long,
+        durChapterTitle: String?
+    ): Int
 
     /**
      * WebDAV 上传进度成功后只落 syncTime

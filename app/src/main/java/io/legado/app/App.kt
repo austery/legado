@@ -55,6 +55,7 @@ import io.legado.app.lib.theme.MonetColorExtract
 import io.legado.app.help.coroutine.Coroutine
 import io.legado.app.help.coroutine.registerAndroidDebugState
 import io.legado.app.help.file.registerAndroidAppFilesDir
+import io.legado.app.help.file.registerAndroidFileDownloader
 import io.legado.app.help.http.Cronet
 import io.legado.app.help.http.ObsoleteUrlFactory
 import io.legado.app.help.http.okHttpClient
@@ -226,6 +227,9 @@ class App : Application() {
         // 须在 CookieStoreProvider 之后 (bridge 通过 CookieStoreProviders.get() 间接访问存储)
         registerSharedCookieJarBridge()
         registerAndroidWebBookProviders()
+        // 注册书籍缓存媒体本体的文件下载器 (commonMain FileDownloaders);
+        // 复用上一步注册的 OkHttpClientProviders 网络栈, 与系统 DownloadManager 下载通道无关
+        registerAndroidFileDownloader()
         // TVBox 影视源宿主: 平台钩子 (jar 类加载/上下文) 与网页嗅探 (WebView)
         // 先注册, 再幂等 init (重载已持久化配置 + 注册 TVBox 取数委派; 与漫画/视频插件
         // 委派并列, 各实现身份互斥, 与注册顺序无关)
@@ -294,7 +298,8 @@ class App : Application() {
         // app 端通过 callback 把下载完成事件回放到活动阅读实例)
         CacheBook.registerCallback()
         registerAndroidPreferenceProvider()
-        // 莫奈取色自动跟随:开关仍开着则冷启动补挂壁纸颜色监听 (只挂监听不派生, 8 键已持久化);
+        // 莫奈取色开关: 开着则冷启动补挂壁纸颜色监听, 并按当前壁纸校正派生色层
+        // (应用不在运行期间换过壁纸时派生色仍是旧壁纸的);
         // 必须在 registerAndroidPreferenceProvider 之后 (恢复判定读跟随开关 pref)
         MonetColorExtract.restoreListenerIfNeeded(this)
         // 手动改色出口: 主题定制对话框提交色值前通知安卓拆掉跟随机关 (桌面/iOS/鸿蒙无该机制, 不注册)

@@ -11,14 +11,20 @@ import io.legado.app.help.book.addType
 import io.legado.app.help.book.isImage
 import io.legado.app.help.book.isLocal
 import io.legado.app.help.book.isLocalTxt
+import io.legado.app.help.book.isMediaDirBook
 import io.legado.app.help.book.isNotShelf
+import io.legado.app.help.book.isRemoteVideo
+import io.legado.app.help.book.isType
 import io.legado.app.help.book.isWebFile
 import io.legado.app.help.book.removeType
 import io.legado.app.help.book.updateTo
 import io.legado.app.help.coroutine.IoDispatcher
 import io.legado.app.help.toast.Toasters
 import io.legado.app.lib.webdav.ObjectNotFoundException
+import io.legado.app.model.fileBook.BitmapProviders
 import io.legado.app.model.fileBook.FileBook
+import io.legado.app.model.fileBook.FileBookProviders
+import io.legado.app.model.fileBook.RemoteDirMetadata
 import io.legado.app.model.webBook.WebBook
 import io.legado.app.ui.root.ImportStageOwner
 import io.legado.app.ui.root.PlatformCapabilityProviders
@@ -27,6 +33,8 @@ import io.legado.app.ui.root.AppRoute
 import io.legado.app.ui.root.screenModelScope
 import io.legado.app.ui.widget.dialog.WaitDialogHandle
 import io.legado.app.utils.ConvertUtils
+import io.legado.app.utils.File
+import io.legado.app.utils.toInputStream
 import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.concurrent.atomics.incrementAndFetch
@@ -43,6 +51,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import legado.ui.generated.resources.Res
 import legado.ui.generated.resources.error_get_book_info
 import legado.ui.generated.resources.error_get_chapter_list
@@ -273,6 +282,53 @@ class BookInfoScreenModel(initialBook: Book? = null) : ScreenModel {
     }
 
     /**
+     * WebDav 目录书刷新: 从目录原始侧车 (NFO/封面) 读非空字段; 不下载书籍本体,
+     * 空字段保留旧值。仅处理远端 WebDav 目录, 本地目录不经过这里。
+     */
+    private suspend fun refreshWebDavDirInfo(book: Book) {
+        try {
+            val metadata = withContext(IoDispatcher) {
+                RemoteDirMetadata.read(
+                    book.bookUrl,
+                    firstImageFallback = book.isImage,
+                    parent = currentCoroutineContext()[Job],
+                )
+            } ?: return
+            metadata.name?.takeIf { it.isNotBlank() }?.let { book.name = it }
+            metadata.intro?.takeIf { it.isNotBlank() }?.let { book.intro = it }
+            metadata.kind?.takeIf { it.isNotBlank() }?.let { book.kind = it }
+            var coverChanged = false
+            metadata.coverBytes?.let { bytes ->
+                withContext(IoDispatcher) {
+                    val coverPath = FileBookProviders.get().getCoverPath(book.bookUrl)
+                    val written = runCatching {
+                        BitmapProviders.get().decodeStreamAndCompressToJpeg(
+                            bytes.toInputStream(), File(coverPath), 90,
+                        )
+                    }.onFailure {
+                        AppLog.put("写入目录书封面失败\n${it.message}", it)
+                    }.getOrDefault(false)
+                    if (written) {
+                        book.coverUrl = coverPath
+                        coverChanged = true
+                    }
+                }
+            }
+            withContext(IoDispatcher) {
+                if (AppDbProviders.get().bookDao.has(book.bookUrl)) {
+                    AppDbProviders.get().bookDao.update(book)
+                }
+            }
+            if (coverChanged) dispatch(BookInfoUiEvent.BumpCoverTick)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            currentCoroutineContext().ensureActive()
+            AppLog.put("刷新目录书信息失败\n${e.message}", e)
+        }
+    }
+
+    /**
      * 刷新书籍信息 + 目录 (对照 app 端 BookInfoViewModel.refreshBook + BaseReadViewModel.loadBookInfo)。
      * [bookSource] 由调用方查好传入; 无论成功失败都会 dispatch UpdateToc 解除加载中状态。
      */
@@ -283,10 +339,19 @@ class BookInfoScreenModel(initialBook: Book? = null) : ScreenModel {
         canReName: Boolean = true,
         runPreUpdateJs: Boolean = true,
         isSearchBook: Boolean = false,
+        forceMediaDirReload: Boolean = false,
     ) {
         launchRefreshing {
-            // 对照 app 端 refreshBook 前置: 本地非漫画书拉 WebDav 远端更新, 其余同步书源名
-            if (book.isLocal && !book.isImage) {
+            // 目录书源是整个目录 (且远端目录书没有可下载的单文件), 不参与“从 WebDav 拉更新”
+            // WebDav 目录书从原始目录侧车重读 (只处理远端目录, 不下载书籍本体)
+            if (book.isLocal && book.isMediaDirBook &&
+                book.bookUrl.startsWith(BookType.webDavTag)
+            ) {
+                refreshWebDavDirInfo(book)
+            }
+            if (book.isLocal && !book.isImage && !book.isRemoteVideo &&
+                !book.isMediaDirBook
+            ) {
                 val capabilities = PlatformCapabilityProviders.get()
                 try {
                     capabilities.refreshWebDavBook(book)
@@ -306,7 +371,9 @@ class BookInfoScreenModel(initialBook: Book? = null) : ScreenModel {
                 }
             }
             val toc = try {
-                loadBookInfo(book, bookSource, canReName, runPreUpdateJs, isSearchBook)
+                loadBookInfo(
+                    book, bookSource, canReName, runPreUpdateJs, isSearchBook, forceMediaDirReload
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
@@ -332,7 +399,11 @@ class BookInfoScreenModel(initialBook: Book? = null) : ScreenModel {
         runPreUpdateJs: Boolean = true,
     ) {
         launchRefreshing {
-            val toc = loadChapterList(book, bookSource, runPreUpdateJs)
+            val toc = if (book.isType(BookType.mediaDir)) {
+                loadMediaDirChapterList(book, bookSource, runPreUpdateJs)
+            } else {
+                loadChapterList(book, bookSource, runPreUpdateJs)
+            }
             upShowBook(book, toc, errorLoadToc)
         }
     }
@@ -350,6 +421,10 @@ class BookInfoScreenModel(initialBook: Book? = null) : ScreenModel {
         val wordCounts = arrayListOf<String>()
         book.wordCount?.takeIf { it.isNotBlank() }?.let { wordCounts.add(it) }
         if (book.isLocal) {
+            // 目录书的 bookUrl 是目录引用, 不是可求大小的普通文件, 不按文件读取
+            if (book.isType(BookType.mediaDir)) {
+                return book.wordCount?.takeIf { it.isNotBlank() }.orEmpty()
+            }
             // 能力面在块外取: try 只兜"读文件大小失败", 不该顺带吞掉 registry 未注册与协程取消
             val capabilities = PlatformCapabilityProviders.get()
             val size = try {
@@ -392,11 +467,22 @@ class BookInfoScreenModel(initialBook: Book? = null) : ScreenModel {
         canReName: Boolean,
         runPreUpdateJs: Boolean,
         isSearchBook: Boolean,
+        forceMediaDirReload: Boolean,
     ): List<BookChapter> {
         if (book.isLocal) {
             val tmp = book.copy()
             FileBook.upBookInfo(book)
-            return if (tmp.tocUrl != book.tocUrl || book.totalChapterNum == 0) {
+            // 目录书没有可比较的目录地址: 默认先读已保存章节, 仅缓存为空或用户显式刷新时重新列举。
+            // 首次导入时目录行为空, 仍会走回源扫描; 手动刷新绕过缓存以反映增删文件。
+            if (book.isType(BookType.mediaDir)) {
+                return loadMediaDirChapterList(
+                    book, bookSource, runPreUpdateJs, forceReload = forceMediaDirReload
+                )
+            }
+            // 未入架临时书在库里没有目录行: 走库读只会得到空目录, 必须解析书文件本身
+            return if (book.isNotShelf || tmp.tocUrl != book.tocUrl ||
+                book.totalChapterNum == 0
+            ) {
                 loadChapterList(book, bookSource, runPreUpdateJs)
             } else {
                 appDb.bookChapterDao.getChapterList(book.bookUrl)
@@ -438,6 +524,19 @@ class BookInfoScreenModel(initialBook: Book? = null) : ScreenModel {
             Toasters.get().toast(getString(Res.string.error_get_book_info))
             emptyList()
         }
+    }
+
+    private suspend fun loadMediaDirChapterList(
+        book: Book,
+        bookSource: BookSource?,
+        runPreUpdateJs: Boolean,
+        forceReload: Boolean = false,
+    ): List<BookChapter> {
+        if (!forceReload) {
+            val cached = appDb.bookChapterDao.getChapterList(book.bookUrl)
+            if (cached.isNotEmpty()) return cached
+        }
+        return loadChapterList(book, bookSource, runPreUpdateJs)
     }
 
     /** 对照 app 端 BaseReadViewModel.loadChapterList。 */

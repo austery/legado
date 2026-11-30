@@ -20,7 +20,8 @@ final class SourceSwitchLocatorTests: XCTestCase {
             .replacingOccurrences(of: "tag.h1@text", with: "tag.h1@text##$## " + suffix)
         if emptyContent { json = json.replacingOccurrences(of: "\"content\": \"id.content@text\"", with: "\"content\": \"\"") }
         if let chapterName {
-            json = json.replacingOccurrences(of: "\"chapterName\": \"text\"", with: "\"chapterName\": \"text##\(chapterName)\"")
+            let ruleSuffix = chapterName.hasPrefix("@js:") ? chapterName : "##" + chapterName
+            json = json.replacingOccurrences(of: "\"chapterName\": \"text\"", with: "\"chapterName\": \"text\(ruleSuffix)\"")
         }
         if volumeCatalog {
             json = json.replacingOccurrences(of: "class.toc@href", with: "class.toc@href##/toc/1##/toc/chapter-end")
@@ -107,6 +108,22 @@ final class SourceSwitchLocatorTests: XCTestCase {
         let result = try await locate(old: "Chapter 2##第2章 白眉针", new: "Chapter 3##第2章：  白眉 针！")
         XCTAssertEqual(result.titles, ["Chapter 1", "Chapter 2", "第2章：  白眉 针！"])
         XCTAssertEqual(result.located, 2)
+    }
+
+    func testRareHanTitleRelocationMatchesTheBaseline() async throws {
+        let cases: [(target: String, decoy: String, expectedIndex: Int32)] = [
+            ("㐀", "㐁", 2),
+            ("𠀀", "𠀁", 0),
+        ]
+        for (target, decoy, expectedIndex) in cases {
+            let matchingTitle = "第36章 \(target)白眉针"
+            let earlierTitle = "第37章 \(decoy)白眉针"
+            let newRule = "@js:result == 'Chapter 1' ? '\(earlierTitle)' : " +
+                "result == 'Chapter 3' ? '\(matchingTitle)' : result"
+            let result = try await locate(old: "Chapter 2##\(matchingTitle)", new: newRule)
+            XCTAssertEqual(result.titles, [earlierTitle, "Chapter 2", matchingTitle])
+            XCTAssertEqual(result.located, expectedIndex, matchingTitle)
+        }
     }
 
     func testSameChapterNumberWithDifferentNameMatchesByNumber() async throws {

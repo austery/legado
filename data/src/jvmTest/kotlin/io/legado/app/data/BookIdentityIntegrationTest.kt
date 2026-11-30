@@ -2,6 +2,7 @@ package io.legado.app.data
 
 import androidx.room3.Room
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
+import io.legado.app.constant.BookType
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookChapter
 import kotlin.test.assertFailsWith
@@ -83,6 +84,29 @@ class BookIdentityIntegrationTest {
                 database.bookDao.insert(first.copy(bookUrl = "blank-$blank", author = blank))
                 assertEquals(null, database.bookDao.getBook("Title", blank))
             }
+        }
+    }
+
+    @Test
+    fun remoteVideoConflictCheckFindsOtherUrlsWithNoAuthor() = runBlocking {
+        withDatabase { database ->
+            val dao = database.bookDao
+            val first = Book(
+                bookUrl = "https://first.example/video.mp4",
+                origin = BookType.webDavTag,
+                name = "Video",
+                author = "",
+                type = BookType.video or BookType.local,
+            )
+            val otherUrl = "https://other.example/video.mp4"
+            assertFalse(dao.hasConflictingBook(first.name, first.author, first.bookUrl))
+
+            dao.insert(first)
+            assertFalse(dao.hasConflictingBook(first.name, first.author, first.bookUrl))
+            assertTrue(dao.hasConflictingBook(first.name, first.author, otherUrl))
+
+            dao.insert(first.copy(bookUrl = otherUrl))
+            assertTrue(dao.hasConflictingBook(first.name, first.author, first.bookUrl))
         }
     }
 

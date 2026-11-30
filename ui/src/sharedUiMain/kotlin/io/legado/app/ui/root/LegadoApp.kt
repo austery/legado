@@ -46,6 +46,8 @@ import io.legado.app.data.entities.BookGroup
 import io.legado.app.data.entities.BookSource
 import io.legado.app.help.coroutine.IoDispatcher
 import io.legado.app.help.showSourceLogin
+import io.legado.app.help.ui.OpenVideoPlayerProvider
+import io.legado.app.help.ui.OpenVideoPlayerProviders
 import io.legado.app.model.ActiveReadBookRegistry
 import io.legado.app.model.AudioPlayShared
 import io.legado.app.model.CheckSourceShared
@@ -71,6 +73,8 @@ import io.legado.app.ui.book.read.ReadBookEvents
 import io.legado.app.ui.book.read.ReadConfigChange
 import io.legado.app.ui.book.read.readerAutoPageActive
 import io.legado.app.ui.book.read.readerMenuLayoutVisible
+import io.legado.app.ui.book.video.VideoPlayScreenModel
+import io.legado.app.ui.book.video.VideoPlayPlatformProviders
 import io.legado.app.ui.bookshelf.CoverSlotRatio
 import io.legado.app.ui.bookshelf.LocalBookCoverSlot
 import io.legado.app.ui.bookshelf.toCoverBook
@@ -133,8 +137,53 @@ fun LegadoApp(
         LocalScreenModelStore provides screenModelStore,
         LocalPlatformCapabilities provides capabilities,
     ) {
-        // 暴露 navigator 给非 Composable 代码 (Dialog/Fragment/Activity)
-        SideEffect { AppNavigatorProviders.register(navigator) }
+        // 导航调度宿主: 后台线程经 dispatch 投来的导航动作在界面主线程 scope 执行,
+        // 组合销毁即注销 (按实例比对, 旧宿主不清新宿主)。
+        val dispatchScope = rememberCoroutineScope()
+        val navigatorHost = remember(navigator, dispatchScope) {
+            AppNavigatorProviders.Host(navigator, dispatchScope)
+        }
+        SideEffect { AppNavigatorProviders.registerHost(navigatorHost) }
+        DisposableEffect(navigatorHost) {
+            onDispose { AppNavigatorProviders.unregisterHost(navigatorHost) }
+        }
+        // openVideoPlayer 窄 SPI: data 层解析直链后回调, 推现有视频播放页路由。
+        // 桌面 (无系统小窗参与面的平台) 在创建路由前把 isFloat 归一为 false。
+        // 栈顶已是同一 Direct target (全字段含 title/headers/mime) 的视频页时复用该页,
+        // 是否小窗用模型请求表达 (true 重新武装 / false 取消未执行意图), 不靠叠新页。
+        val openVideoPlayerProvider = remember(navigatorHost, screenModelStore) {
+            OpenVideoPlayerProvider { target, isFloat ->
+                val wantFloat =
+                    isFloat && (VideoPlayPlatformProviders.getOrNull()?.participatesInPictureInPicture == true)
+                AppNavigatorProviders.dispatchOn(navigatorHost) {
+                    val topEntry = backStack.value.lastOrNull()
+                    val topVideoPlay = topEntry?.route as? AppRoute.VideoPlay
+                    if (topEntry != null && topVideoPlay != null && topVideoPlay.playTarget == target) {
+                        val model =
+                            screenModelStore.getOrCreateTyped(topEntry) { VideoPlayScreenModel() }
+                        if (wantFloat) model.armAutoPictureInPicture(target)
+                        else model.cancelAutoPictureInPicture()
+                    } else {
+                        // 视频页是单页路由: push 可能命中栈中已存在的视频页 (不在栈顶也复用)。
+                        // 意图必须落在该现存模型上, 不能只靠 Route 首次组合时的 isFloat 才生效。
+                        val existedIds = backStack.value.mapTo(mutableSetOf()) { it.id }
+                        val entryId = push(AppRoute.VideoPlay(target = target, isFloat = wantFloat))
+                        val reusedEntry = backStack.value.lastOrNull()
+                            ?.takeIf { entry -> entry.id == entryId && entry.id in existedIds }
+                        if (reusedEntry != null) {
+                            val model =
+                                screenModelStore.getOrCreateTyped(reusedEntry) { VideoPlayScreenModel() }
+                            if (wantFloat) model.armAutoPictureInPicture(target)
+                            else model.cancelAutoPictureInPicture()
+                        }
+                    }
+                }
+            }
+        }
+        DisposableEffect(openVideoPlayerProvider) {
+            OpenVideoPlayerProviders.register(openVideoPlayerProvider)
+            onDispose { OpenVideoPlayerProviders.unregister(openVideoPlayerProvider) }
+        }
 
         val entries by navigator.backStack.collectAsState()
         // 大图共享元素状态 (整个应用一份): 源封面与全屏查看器按它推导各自的 visible
@@ -376,17 +425,25 @@ fun LegadoApp(
             // 无进度的完成 (Android 按键/硬件返回、旧式返回手势) 走 onBackClick 直接返回; 页面栈现取现读
             // (返回链是否真的出栈由状态机与它比对), 不用组合期的快照。
             val backGestureScope = rememberCoroutineScope()
+            val predictiveBackPreviewSuppressed by navigator.predictiveBackPreviewSuppressed.collectAsState()
             PlatformPredictiveBackHandler(
                 enabled = entries.size > 1 || capabilities.supportsSystemBack,
                 onGesture = { gesture ->
-                    routeTransition.driveInteractiveBack(
-                        gesture = gesture,
-                        entries = { navigator.backStack.value },
-                        scope = backGestureScope,
-                        cancelDurationMillis = transitionSampler.popDurationMillis,
-                        cancelEasing = effectiveSpec.popEasing.toComposeEasing(),
-                        onComplete = { if (!performBack(navigator)) capabilities.onBackUnconsumed() },
-                    )
+                    if (predictiveBackPreviewSuppressed) {
+                        // 栈顶页在当前深度内自行返回: 手势只消费进度, 不预览整页出栈
+                        consumeInteractiveBackWithoutPreview(gesture) {
+                            if (!performBack(navigator)) capabilities.onBackUnconsumed()
+                        }
+                    } else {
+                        routeTransition.driveInteractiveBack(
+                            gesture = gesture,
+                            entries = { navigator.backStack.value },
+                            scope = backGestureScope,
+                            cancelDurationMillis = transitionSampler.popDurationMillis,
+                            cancelEasing = effectiveSpec.popEasing.toComposeEasing(),
+                            onComplete = { if (!performBack(navigator)) capabilities.onBackUnconsumed() },
+                        )
+                    }
                 },
                 onBackClick = { if (!performBack(navigator)) capabilities.onBackUnconsumed() },
             )
@@ -823,6 +880,14 @@ private suspend fun handleLaunchRequest(
                             book = book.toRouteRef(),
                             chapterIndex = AudioPlayShared.durChapterIndex,
                             chapterPos = AudioPlayShared.durChapterPos,
+                        )
+                    )
+                } else if (AudioPlayShared.directUrl != null) {
+                    // 外部直投音频正在播: 通知点击回到直投页 (无书可解析)
+                    navigator.push(
+                        AppRoute.AudioDirect(
+                            url = AudioPlayShared.directUrl!!,
+                            title = AudioPlayShared.directTitle,
                         )
                     )
                 } else if (request.bookUrl != null) {

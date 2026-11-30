@@ -95,6 +95,8 @@ ksoup = "0.2.6"
 # native 端字符集编解码 (modules/charset-native; 与 ksoup 0.2.6 的依赖链同版本)
 fleeksoft-charset = "0.0.8"
 fleeksoft-io = "0.0.8"
+# RFC 3986 URI 解析/规范化 (无 ohosArm64 变体, 鸿蒙经 :modules:uri-reference-ohos 源码重编)
+uri-reference = "1.0"
 kxml2 = "2.3.0"
 jsvg = "2.1.0"
 androidsvg = "1.4"
@@ -104,6 +106,7 @@ commonsCompress = "1.28.0"
 junrar = "8.1.0"
 xz = "1.12"
 pdfbox = "3.0.8"
+jaudiotagger = "3.0.1"
 
 # ===== JS 引擎 / 加密 / 简繁转换 =====
 hutool = "5.8.22"
@@ -238,6 +241,7 @@ kmp-zip-okio = { module = "no.synth:kmp-zip-okio", version.ref = "kmp-zip" }
 epub4kmp-core = { module = "com.darkrockstudios:epub4kmp-core", version.ref = "epub4kmp" }
 ktor-client-core = { module = "io.ktor:ktor-client-core", version.ref = "ktor" }
 ktor-client-cio = { module = "io.ktor:ktor-client-cio", version.ref = "ktor" }
+ktor-client-curl = { module = "io.ktor:ktor-client-curl", version.ref = "ktor" }
 ktor-client-darwin = { module = "io.ktor:ktor-client-darwin", version.ref = "ktor" }
 ktor-server-core = { module = "io.ktor:ktor-server-core", version.ref = "ktor" }
 ktor-server-cio = { module = "io.ktor:ktor-server-cio", version.ref = "ktor" }
@@ -254,6 +258,7 @@ coil3-network-ktor3 = { module = "io.coil-kt.coil3:coil-network-ktor3", version.
 ksoup = { module = "com.fleeksoft.ksoup:ksoup", version.ref = "ksoup" }
 fleeksoft-charset = { module = "com.fleeksoft.charset:charset", version.ref = "fleeksoft-charset" }
 fleeksoft-io-core = { module = "com.fleeksoft.io:io-core", version.ref = "fleeksoft-io" }
+uri-reference = { module = "io.github.kotlingeekdev:uri-reference-kmp", version.ref = "uri-reference" }
 kxml2 = { module = "net.sf.kxml:kxml2", version.ref = "kxml2" }
 jsvg = { module = "com.github.weisj:jsvg", version.ref = "jsvg" }
 androidsvg = { module = "com.caverock:androidsvg-aar", version.ref = "androidsvg" }
@@ -264,6 +269,7 @@ junrar = { module = "com.github.junrar:junrar", version.ref = "junrar" }
 ui = { module = "org.jetbrains.compose.ui:ui", version.ref = "cmp" }
 xz = { module = "org.tukaani:xz", version.ref = "xz" }
 pdfbox = { module = "org.apache.pdfbox:pdfbox", version.ref = "pdfbox" }
+jaudiotagger = { module = "net.jthink:jaudiotagger", version.ref = "jaudiotagger" }
 
 # ===== JS 引擎 / 加密 / 简繁转换 =====
 hutool-crypto = { module = "cn.hutool:hutool-crypto", version.ref = "hutool" }

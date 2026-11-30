@@ -37,6 +37,7 @@ import io.legado.app.ui.root.RouteResults
 import io.legado.app.ui.root.ScreenModelStore
 import io.legado.app.ui.root.SystemBarsPolicy
 import io.legado.app.ui.root.asBook
+import io.legado.app.ui.root.contentKey
 import io.legado.app.ui.root.toRouteRef
 import kotlinx.coroutines.launch
 import legado.ui.generated.resources.Res
@@ -46,6 +47,7 @@ import legado.ui.generated.resources.ok
 import legado.ui.generated.resources.pre_download
 import legado.ui.generated.resources.setting_manga_auto_page_speed
 import legado.ui.generated.resources.sync_book_progress_t
+import legado.ui.generated.resources.unlimited
 import org.jetbrains.compose.resources.stringResource
 
 /**
@@ -78,27 +80,16 @@ fun MangaReaderRoute(
     val backStack by navigator.backStack.collectAsState()
     val scope = rememberCoroutineScope()
 
-    // 初始化书籍数据, 透传书签跳转参数 (对照 app 端 applyBookmarkPosition: chapterIndex/chapterPos)
-    // 只按书的身份重启: 同一页面被单例复用只换章节时不得重发 Init (Init 会重新拉目录)
-    LaunchedEffect(route.book) {
-        screenModel.dispatch(
-            MangaReaderUiEvent.Init(route.book, route.chapterIndex, route.chapterPos)
+    // 目标与定位一起交模型: 换书/同书新定位/同书无定位由模型按冻结内容键分类,
+    // 定位统一在目标目录提交后才施加 (未就绪时只暂存最新一次)。
+    val contentKey = route.book.contentKey
+    LaunchedEffect(contentKey, route.chapterIndex, route.chapterPos) {
+        screenModel.acceptRouteContent(
+            book = route.book,
+            key = contentKey,
+            chapterIndex = route.chapterIndex,
+            chapterPos = route.chapterPos,
         )
-    }
-
-    // 单例页复用: 同一页面被再次打开时路由参数会变 (对照原版 singleTask + onNewIntent)。
-    // 换书交给上面的 Init 全量重载; 只换章节时按新章节定位。
-    val appliedTarget = remember {
-        mutableStateOf(route.book to (route.chapterIndex to route.chapterPos))
-    }
-    LaunchedEffect(route.book, route.chapterIndex, route.chapterPos) {
-        val target = route.book to (route.chapterIndex to route.chapterPos)
-        if (target == appliedTarget.value) return@LaunchedEffect
-        val previous = appliedTarget.value
-        appliedTarget.value = target
-        if (previous.first != target.first) return@LaunchedEffect
-        val index = target.second.first ?: return@LaunchedEffect
-        screenModel.dispatch(MangaReaderUiEvent.OpenChapter(index, target.second.second ?: 0))
     }
 
     // 订阅子页结果回填 (对照 ReadMangaActivity.Content LaunchedEffect + VideoPlayRoute)
@@ -198,13 +189,19 @@ fun MangaReaderRoute(
     // 点击区域配置 (对照 app 端 showDialogFragment<ClickActionConfigDialog>)
     var showClickRegionDialog by remember { mutableStateOf(false) }
 
+    // 本批内容固定的书/书源: 取图/预载/长按保存都用它。state 在异步 lambda 内读到的是活值,
+    // 必须先取进局部再捕获 —— 换源后 currentBook/currentSource 已是新书源, 旧批图片不能拿它
+    // 去取图/写缓存/保存 (I2 同源错误)
+    val contentBook = state.contentBook
+    val contentSource = state.contentSource
+
     MangaReaderScreenContent(
         bookName = state.bookName,
         chapterTitle = state.chapterTitle,
         items = state.items,
         curFinish = state.curFinish,
-        book = screenModel.currentBook,
-        bookSource = screenModel.currentSource,
+        book = contentBook,
+        bookSource = contentSource,
         curChapterIndex = state.curChapterIndex,
         chapterSize = state.chapterSize,
         horizontal = state.horizontal,
@@ -240,7 +237,9 @@ fun MangaReaderRoute(
         },
         onPrevChapter = { screenModel.dispatch(MangaReaderUiEvent.PrevChapter) },
         onNextChapter = { screenModel.dispatch(MangaReaderUiEvent.NextChapter) },
-        onCenterItemChanged = { item, reanchored -> screenModel.onCenterItemChanged(item, reanchored) },
+        onCenterItemChanged = { item, reanchored, batchBookUrl, batchSourceUrl, batchGeneration ->
+            screenModel.onCenterItemChanged(item, reanchored, batchBookUrl, batchSourceUrl, batchGeneration)
+        },
         onPositionRequestConsumed = { request -> screenModel.onPositionRequestConsumed(request) },
         onSeekToPage = { screenModel.seekToPage(it) },
         onRetry = { screenModel.dispatch(MangaReaderUiEvent.Retry) },
@@ -254,7 +253,7 @@ fun MangaReaderRoute(
             scope.launch {
                 runCatching {
                     when (screenModel.platformRenderer?.saveImage(
-                        url, screenModel.currentBook, screenModel.currentSource
+                        url, contentBook, contentSource
                     )) {
                         true -> Toasters.get().toast("保存成功")
                         false -> Toasters.get().toast("保存失败")
@@ -286,8 +285,8 @@ fun MangaReaderRoute(
                 url = url,
                 modifier = modifier,
                 horizontal = horizontal,
-                book = screenModel.currentBook,
-                source = screenModel.currentSource,
+                book = contentBook,
+                source = contentSource,
                 colorFilterConfig = colorFilterConfig,
                 grayEnabled = grayEnabled,
                 onLoadState = onLoadState,
@@ -333,14 +332,31 @@ fun MangaReaderRoute(
         )
     }
 
-    // 预下载章节数 (对照 app 端 showNumberPickerDialog(min=0, max=9999))
+    // 页级图片预载数量: 0 关闭, 1..30 有限窗口, -1 由中性按钮写入“不限制”。
+    // 当前为 -1 时 Picker 显示 0、标题标示不限制; 只有用户实际编辑输入/step/滑条
+    // (包括显式选当前 0) 才落有限值; 未触碰直接确认保留 -1。
     if (showPreDownloadDialog) {
+        val unlimitedCurrent = state.preDownloadNum < 0
+        val title = if (unlimitedCurrent) {
+            stringResource(Res.string.pre_download) + " · " + stringResource(Res.string.unlimited)
+        } else {
+            stringResource(Res.string.pre_download)
+        }
+        var userTouched by remember { mutableStateOf(false) }
         NumberPickerDialog(
-            title = stringResource(Res.string.pre_download),
-            value = state.preDownloadNum,
-            range = 0..9999,
-            onConfirm = {
-                screenModel.setPreDownloadNum(it)
+            title = title,
+            value = state.preDownloadNum.coerceIn(0, 30),
+            range = 0..30,
+            onUserInput = { userTouched = true },
+            neutralButtonText = stringResource(Res.string.unlimited),
+            onNeutral = {
+                screenModel.setPreDownloadNum(-1)
+                showPreDownloadDialog = false
+            },
+            onConfirm = { picked ->
+                screenModel.setPreDownloadNum(
+                    if (unlimitedCurrent && !userTouched) -1 else picked
+                )
                 showPreDownloadDialog = false
             },
             onDismiss = { showPreDownloadDialog = false },
@@ -383,7 +399,7 @@ fun MangaReaderRoute(
             // 旧 url 的行已被删, 目录按旧 url 查库只会空白; 进度类字段也停在进入时的值
             book = screenModel.currentBook ?: book,
             navigator = navigator,
-            onOpenChapter = { index, pos ->
+            onOpenChapter = { _, index, pos, _ ->
                 showTocDialog = false
                 screenModel.dispatch(MangaReaderUiEvent.OpenChapter(index, pos))
             },

@@ -8,17 +8,26 @@ import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookChapter
 import io.legado.app.data.entities.BookSource
 import io.legado.app.exception.ConcurrentException
+import io.legado.app.help.FileUtilsCommon
 import io.legado.app.help.book.BookHelpProviders
+import io.legado.app.help.book.BookHelpShared
 import io.legado.app.help.book.BookStorageProviders
+import io.legado.app.help.book.isLocal
+import io.legado.app.help.book.isVideo
 import io.legado.app.help.casUpdate
 import io.legado.app.help.config.AppConfigProviders
 import io.legado.app.help.coroutine.CompositeCoroutine
 import io.legado.app.help.coroutine.Coroutine
+import io.legado.app.help.file.FileDownloaders
+import io.legado.app.help.writeTextAtomically
 import io.legado.app.model.CacheBookCallbacks.get
 import io.legado.app.model.CacheBookShared.cacheBookMap
 import io.legado.app.model.CacheBookShared.close
 import io.legado.app.model.CacheBookShared.processScope
 import io.legado.app.model.CacheBookShared.startProcessJob
+import io.legado.app.model.analyzeRule.AnalyzeRuleFactories
+import io.legado.app.model.analyzeRule.AnalyzeUrlFactories
+import io.legado.app.model.video.VideoMediaParser
 import io.legado.app.model.webBook.WebBook.getContentAwait
 import io.legado.app.model.webBook.WebBook.getBookInfoAwait
 import io.legado.app.model.webBook.WebBook.getChapterListAwait
@@ -39,6 +48,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
@@ -53,6 +63,12 @@ import kotlinx.coroutines.sync.withLock
 import kotlin.concurrent.Volatile
 import kotlin.coroutines.CoroutineContext
 import kotlin.math.min
+
+/** 线上音视频单章媒体本体已落盘 (UP_DOWNLOAD 载荷): 书架管理把该章并入该书的已缓存章节集合。 */
+data class MediaCachedChapter(
+    val bookUrl: String,
+    val chapterUrl: String,
+)
 
 /**
  * 跨平台 CacheBook 调度核心 (commonMain): 章节预下载调度。
@@ -136,12 +152,20 @@ object CacheBookShared {
     /**
      * 按 bookUrl 获取或创建 [CacheBookModelShared] (对照 app 端 CacheBook.getOrCreate(bookUrl))。
      *
+     * 本地书的内容即源文件, 不需要预下载: 已有模型在锁内按模型里的书判定并直接返回 null,
+     * 零额外查库; 模型未命中时才查书, 本地书同样不建模型也不查书源。
+     *
      * @param bookUrl 书籍唯一标识
-     * @return 书籍无书源或不存在时返回 null
+     * @return 本地书、书籍无书源或不存在时返回 null
      */
     suspend fun getOrCreate(bookUrl: String): CacheBookModelShared? {
-        synchronized(lock) { cacheBookMap[bookUrl]?.let { return it } }
+        synchronized(lock) {
+            cacheBookMap[bookUrl]?.let {
+                return if (it.book.isLocal) null else it
+            }
+        }
         val book = AppDbProviders.get().bookDao.getBook(bookUrl) ?: return null
+        if (book.isLocal) return null
         val bookSource =
             AppDbProviders.get().bookSourceDao.getBookSource(book.origin) ?: return null
         return getOrCreate(bookSource, book)
@@ -157,22 +181,22 @@ object CacheBookShared {
      * 只需放弃本次入队。
      *
      * 失败原因对用户可见: 入队失败是用户主动点缓存后能遇到的真实结果 (书源被删、书不在
-     * 书架、范围填反), 静默返回会让入口看起来毫无反应。本方法是四端缓存入口的唯一上报点,
+     * 书架、本地书无需缓存、范围填反), 静默返回会让入口看起来毫无反应。本方法是四端缓存入口的唯一上报点,
      * 提示走 [AppLog] 的 toast 通道, 各端启动器不再重复处理返回值。
      *
      * @param start 起始章节 index (含)
      * @param end 结束章节 index (含); <0 表示下载到最后一章
-     * @return false = 这本书已取不到 (不在书架/已删/无书源)、目录保障失败或范围无效
+     * @return false = 这本书已取不到 (不在书架/已删/本地书无需缓存/无书源)、目录保障失败或范围无效
      */
     suspend fun enqueueDownload(bookUrl: String, start: Int, end: Int): Boolean {
         val cacheBook = getOrCreate(bookUrl)
         if (cacheBook == null) {
-            // 区分两种取不到的原因: 书不在库与书源被删的处置不同 (前者去书架添加, 后者去换源)
+            // 区分取不到的原因: 书不在库、本地书内容即源文件、书源被删的处置不同
             val book = AppDbProviders.get().bookDao.getBook(bookUrl)
-            val msg = if (book == null) {
-                "无法开始缓存: 书籍不在书架"
-            } else {
-                "无法开始缓存《${book.name}》: 书源已删除或失效"
+            val msg = when {
+                book == null -> "无法开始缓存: 书籍不在书架"
+                book.isLocal -> "无法开始缓存《${book.name}》: 本地书内容即源文件, 无需缓存"
+                else -> "无法开始缓存《${book.name}》: 书源已删除或失效"
             }
             AppLog.put(msg, toast = true)
             return false
@@ -200,6 +224,8 @@ object CacheBookShared {
 
     /**
      * 按书源 + 书籍获取或创建 [CacheBookModelShared] (对照 app 端 CacheBook.getOrCreate)。
+     *
+     * 调用方提供非本地书及其对应书源。
      *
      * @param bookSource 书源 (存在时更新, 书源可能会变化, 必须更新)
      * @param book 书籍
@@ -641,7 +667,38 @@ object CacheBookShared {
                     return
                 }
                 val bookHelp = BookHelpProviders.get()
-                if (BookStorageProviders.get().hasContent(book, chapter)) {
+                if (BookHelpShared.isChapterMediaBook(book)) {
+                    // 线上音视频书: 手动缓存的正文就是要播的媒体本体, 不走正文缓存链
+                    Coroutine.async(
+                        scope,
+                        context,
+                        start = CoroutineStart.LAZY,
+                        executeContext = context
+                    ) {
+                        cacheMediaChapter(chapter)
+                    }.onSuccess {
+                        onSuccess(chapter)
+                        // 媒体本体已落盘才计入书架缓存计数 (无本体/仅歌词/M3U8 清单不加)
+                        if (BookHelpShared.hasChapterMediaCache(book, chapter)) {
+                            postEvent(EventBus.UP_DOWNLOAD, MediaCachedChapter(book.bookUrl, chapter.url))
+                        }
+                    }.onError {
+                        onPreError(chapter, it)
+                        //出现错误等待一秒后重新加入待下载列表
+                        try {
+                            delay(1000)
+                            onPostError(chapter, it)
+                        } finally {
+                            onRetryFinished()
+                        }
+                    }.onCancel {
+                        onCancel(chapterIndex)
+                    }.onFinally {
+                        onFinally()
+                    }.also {
+                        tasks.add(it)
+                    }
+                } else if (BookStorageProviders.get().hasContent(book, chapter)) {
                     Coroutine.async(
                         scope,
                         context,
@@ -709,6 +766,81 @@ object CacheBookShared {
             }
             // 锁外启动; 若 stop() 在窗口内 tasks.clear() 已取消该 LAZY 任务, start() 为 no-op
             task.start()
+        }
+
+        /**
+         * 线上音视频书的手动章节缓存: 把播放侧解析出的单体媒体写入章节缓存目录。
+         *
+         * 只有手动缓存队列会走到这里, 播放链路不调用。媒体地址与请求头沿用播放侧解析结果
+         * (视频走 [VideoMediaParser], 音频走 [AnalyzeUrlFactories] + [io.legado.app.model.analyzeRule.AnalyzeUrlCore.resolveMedia]),
+         * 只缓存白名单单体媒体: m3u8 清单与取不到后缀的地址不缓存, 直接算本次完成。
+         * 已缓存 (正文白名单媒体存在) 不再重下; 歌词按书源 subContent 规则另存同基名 `.lrc`,
+         * 取不到不影响媒体缓存结果。
+         */
+        private suspend fun cacheMediaChapter(chapter: BookChapter) {
+            val storage = BookStorageProviders.get()
+            if (storage.hasContent(book, chapter)) return
+            val content = getContentAwait(bookSource, book, chapter, needSave = false)
+            val (mediaUrl, headers) = resolveMediaRequest(content, chapter) ?: return
+            val urlPath = mediaUrl.substringBefore('?').substringBefore('#')
+            val suffix = BookHelpShared.mediaCacheSuffix(urlPath.substringAfterLast('.', "")) ?: return
+            val downloaded = FileDownloaders.get().download(
+                mediaUrl,
+                storage.getCacheDirectory(book),
+                chapter.getFileName(suffix),
+                headers
+            )
+            if (!downloaded) error("媒体缓存下载失败: ${book.name}-${chapter.title}")
+            // 媒体已就位: 取消不得再继续拉歌词
+            currentCoroutineContext().ensureActive()
+            try {
+                cacheLyrics(chapter)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 歌词只是侧车: 普通业务失败不影响媒体本体已缓存的结果;
+                // Error 等致命异常不吞, 由调用链正常传播。
+                AppLog.put("歌词缓存失败: ${book.name}-${chapter.title}\n${e.message}", e)
+            }
+        }
+
+        /** 播放侧同一套媒体解析: 视频复用共享解析器, 音频复用书源地址规则。 */
+        private suspend fun resolveMediaRequest(
+            content: String,
+            chapter: BookChapter
+        ): Pair<String, Map<String, String>>? {
+            if (content.isBlank()) return null
+            if (book.isVideo) {
+                return VideoMediaParser.parse(content, bookSource).mediaRequest()
+            }
+            return AnalyzeUrlFactories.create(
+                rawUrl = content,
+                source = bookSource,
+                ruleData = book,
+                chapter = chapter,
+                coroutineContext = currentCoroutineContext(),
+            ).resolveMedia()
+        }
+
+        /** 手动缓存时同基名补一份书源歌词 (subContent 规则, 与播放侧同一份规则)。 */
+        private suspend fun cacheLyrics(chapter: BookChapter) {
+            val subContent = bookSource.contentRule.subContent
+            if (subContent.isNullOrBlank()) return
+            val rule = AnalyzeRuleFactories.create(book, bookSource).apply {
+                coroutineContext = currentCoroutineContext()
+                setBaseUrl(chapter.url)
+                this.chapter = chapter
+            }
+            val raw = rule.evalJS(subContent) as? List<*> ?: return
+            val lrcText = LrcParser.parse(raw).raw ?: return
+            currentCoroutineContext().ensureActive()
+            val path = FileUtilsCommon.getPath(
+                BookStorageProviders.get().getCacheDirectory(book),
+                chapter.getFileName("lrc")
+            )
+            if (!writeTextAtomically(path, lrcText)) {
+                AppLog.put("歌词缓存写入失败: ${book.name}-${chapter.title}\n$path")
+            }
         }
 
         /**

@@ -248,47 +248,35 @@ object FileUtilsBase {
         return src.renameTo(tar)
     }
 
-    /** Unique replacement backups are owned by their creating operation, not by filename alone. */
+    /**
+     * 配套备份件的文件名后缀: [deleteWithReplaceBackup] 删除目标后顺带删除
+     * `目标名 + 本后缀` 的同名备份件。
+     */
     private const val REPLACE_BACKUP_SUFFIX = ".bak"
 
     /**
      * 用 [src] 整份替换 [dst], 任一步失败都保持 [dst] 已有的内容可用。
      *
-     * 流程: 直接改名 (同卷上是纯元数据操作, 安卓/Linux/macOS 原子覆盖目标) → 改名被拒 (Windows
-     * 上目标已存在时改名不成功) 时原文件退到 [REPLACE_BACKUP_SUFFIX] 备份名让出目标名后重试 →
-     * 重试成功才清掉备份, 重试失败把原文件改回原位。全程不删原文件。
-     *
-     * Only the unique backup owned by this invocation may be removed.
-     *
-     * [src] 与 [dst] 必须同卷 (调用方的临时文件都落在目标目录或同一应用数据分区内): 跨卷只剩
-     * 整份复制一条路, 复制中断会留下半截目标。
+     * 同目录/同卷原子替换由各平台实现 ([moveReplacing]) 完成, 平台真实异常 (含跨卷)
+     * 原样抛出。
      *
      * [src] 的内容校验由调用方在调用前完成 —— 改名不复制字节, 校验过的临时文件原样成为目标。
-     *
-     * 失败抛 [IOException] (消息给出失败环节与原文件去向), [src] 保持原样由调用方清理。
      */
     fun replaceFileAtomically(src: File, dst: File) {
         dst.parentFile?.mkdirs()
-        val backup = File(dst.parentFile, dst.name + "." + randomUUIDString() + REPLACE_BACKUP_SUFFIX)
-        if (!src.renameTo(dst)) {
-            if (!dst.exists()) {
-                throw IOException("替换落盘失败: ${dst.path}")
-            }
-            if (!dst.renameTo(backup)) {
-                throw IOException("替换落盘失败, 原文件被占用: ${dst.path}")
-            }
-            if (!src.renameTo(dst)) {
-                if (!backup.renameTo(dst)) {
-                    throw IOException("替换落盘失败, 原文件在 ${backup.path}")
-                }
-                throw IOException("替换落盘失败, 原文件未动: ${dst.path}")
-            }
-        }
-        backup.delete()
+        moveReplacing(src, dst)
     }
 
-    /** Delete only the requested file; adjacent backup names may belong to the user. */
-    fun deleteWithReplaceBackup(target: File): Boolean = target.delete()
+    /**
+     * 删除 [target] 并顺带删除其 `.bak` 备份件。
+     *
+     * @return [target] 本身是否删除成功 (备份件是否清掉不影响返回值)
+     */
+    fun deleteWithReplaceBackup(target: File): Boolean {
+        val deleted = target.delete()
+        File(target.parentFile, target.name + REPLACE_BACKUP_SUFFIX).delete()
+        return deleted
+    }
 
     /**
      * 读取文本文件, 失败将返回空串
