@@ -41,6 +41,7 @@ class LocalTxtImportNativeTest {
         val previousResources = runCatching { DefaultDataResourceProviders.get() }.getOrNull()
         val previousFiles = runCatching { FileBookProviders.get() }.getOrNull()
         val previousLocator = runCatching { LocalBookLocators.get() }.getOrNull()
+        val previousPolicy = NativeLocalBookPolicies.get()
         fun bind() {
             AppDatabaseProviders.register(object : AppDatabaseProvider { override val appDb = db })
             AppDbProviders.register(NativeAppDbAccessor())
@@ -55,12 +56,12 @@ class LocalTxtImportNativeTest {
             })
             DefaultDataResourceProviders.register(object : DefaultDataResourceProvider { override fun readResource(name: String) = "[]" })
             FileBookProviders.register(NativeFileBookAccessor())
-            LocalBookLocators.register(LocalTxtLocator(NativeLocalBookLocator()))
+            EngineHost.registerLocalBookProviders(NativeLocalBookLocator())
             RuleRegexes.register(IosRuleRegex)
             var input = root / "input.txt"
             fs.write(input) { writeUtf8("\uFEFFfirst paragraph\nsecond paragraph 🌿\nlast paragraph\n") }
             val admitted = LocalTxtImport.import(input.toString(), "Original.txt")
-            assertTrue(NativeLocalTxt.owns(admitted.book))
+            assertTrue(LocalTxtBook.owns(admitted.book))
             assertEquals(1, db.nativeShelfDao.listBooks().size)
             val chapter = admitted.chapters.first()
             val body = TextFile.getContent(admitted.book, chapter)
@@ -77,24 +78,24 @@ class LocalTxtImportNativeTest {
             assertEquals(resume, db.nativeResumeDao.get(savedBook.bookUrl))
             assertEquals(listOf(bookmark), db.nativeBookmarkDao.list(savedBook.origin, savedBook.bookUrl))
             // An unavailable database must not mask the failure or leave staging files.
-            val ownedBefore = fs.listRecursively(NativeLocalTxt.root().toPath()).toList().toSet()
+            val ownedBefore = fs.listRecursively(LocalTxtBook.root().toPath()).toList().toSet()
             AppDatabaseProviders.register(object : AppDatabaseProvider {
                 override val appDb: AppDatabase get() = error("synthetic database unavailable")
             })
             try {
                 val failure = assertFailsWith<ShelfStorageFailure> { LocalTxtImport.import(input.toString(), "Unavailable.txt") }
                 assertEquals("synthetic database unavailable", failure.message)
-                assertEquals(ownedBefore, fs.listRecursively(NativeLocalTxt.root().toPath()).toList().toSet())
+                assertEquals(ownedBefore, fs.listRecursively(LocalTxtBook.root().toPath()).toList().toSet())
                 val originalBytes = fs.read(input) { readByteArray() }
                 try {
                     fs.write(input) { writeUtf8("unseen copy with uncertain database admission") }
                     val digest = fs.read(input) { readByteString().sha256().hex() }
-                    val retained = NativeLocalTxt.root().toPath() / digest / "book.txt"
+                    val retained = LocalTxtBook.root().toPath() / digest / "book.txt"
                     val uncertain = assertFailsWith<ShelfStorageFailure> { LocalTxtImport.import(input.toString(), "Uncertain.txt") }
                     assertEquals("synthetic database unavailable", uncertain.message)
                     assertTrue(fs.exists(retained))
                     assertEquals(digest, fs.read(retained) { readByteString().sha256().hex() })
-                    assertFalse(fs.listRecursively(NativeLocalTxt.root().toPath()).any { it.name.endsWith(".staging") })
+                    assertFalse(fs.listRecursively(LocalTxtBook.root().toPath()).any { it.name.endsWith(".staging") })
                 } finally { fs.write(input) { write(originalBytes) } }
             } finally { bind() }
             assertEquals(listOf(savedBook), db.nativeShelfDao.listBooks())
@@ -110,7 +111,7 @@ class LocalTxtImportNativeTest {
             assertEquals(admitted.chapters, relocatedDuplicate.chapters)
             fs.delete(input)
             val reopened = db.nativeShelfDao.openBook(savedBook.origin, savedBook.bookUrl)
-            LocalTxtImport.verify(reopened.book)
+            LocalTxtBook.verify(reopened.book)
             assertEquals(body, TextFile.getContent(reopened.book, reopened.chapters.first()))
             assertEquals(resume, db.nativeResumeDao.get(savedBook.bookUrl))
             assertEquals(listOf(bookmark), db.nativeBookmarkDao.list(savedBook.origin, savedBook.bookUrl))
@@ -118,7 +119,7 @@ class LocalTxtImportNativeTest {
             val distinct = LocalTxtImport.import(input.toString(), "Original.txt")
             assertNotEquals(savedBook.bookUrl, distinct.book.bookUrl)
             assertEquals(2, db.nativeShelfDao.listBooks().size)
-            for (bytes in listOf(byteArrayOf(), byteArrayOf(0xff.toByte()), ByteArray((LocalTxtImport.MAX_BYTES + 1).toInt()) { 65 })) {
+            for (bytes in listOf(byteArrayOf(), byteArrayOf(0xff.toByte()), ByteArray((LocalTxtBook.MAX_BYTES + 1).toInt()) { 65 })) {
                 fs.write(input) { write(bytes) }
                 assertFails { LocalTxtImport.import(input.toString(), "Bad.txt") }
                 assertEquals(2, db.nativeShelfDao.listBooks().size)
@@ -128,7 +129,7 @@ class LocalTxtImportNativeTest {
                 it.execSQL("CREATE TRIGGER fail_txt_chapter BEFORE INSERT ON chapters BEGIN SELECT RAISE(ABORT, 'synthetic TXT failure'); END")
             }
             try {
-                val owned = NativeLocalTxt.root().toPath()
+                val owned = LocalTxtBook.root().toPath()
                 val beforeFiles = fs.listRecursively(owned).toList().toSet()
                 fs.write(input) { writeUtf8("transaction must fail before admission") }
                 val failure = assertFails { LocalTxtImport.import(input.toString(), "Rollback.txt") }
@@ -141,7 +142,7 @@ class LocalTxtImportNativeTest {
                 NativeSQLiteDriver().open((root / "test.db").toString()).use { it.execSQL("DROP TRIGGER fail_txt_chapter") }
             }
             // Cancellation before admission leaves no staging file, copy or shelf row.
-            val owned = NativeLocalTxt.root().toPath()
+            val owned = LocalTxtBook.root().toPath()
             val beforeCancel = fs.listRecursively(owned).toList().toSet()
             fs.write(input) { writeUtf8("cancelled before admission") }
             var thrown: Throwable? = null
@@ -161,14 +162,14 @@ class LocalTxtImportNativeTest {
                 val imported = LocalTxtImport.import(input.toString(), "$tiny.txt")
                 assertEquals(tiny, TextFile.getContent(imported.book, imported.chapters.single()))
             }
-            fs.write(NativeLocalTxt.path(savedBook).toPath()) { writeUtf8("tampered") }
-            assertFailsWith<CacheUnavailable> { LocalTxtImport.verify(savedBook) }
+            fs.write(LocalTxtBook.path(savedBook).toPath()) { writeUtf8("tampered") }
+            assertFailsWith<CacheUnavailable> { LocalTxtBook.verify(savedBook) }
             // Re-importing the original bytes never overwrites a changed owned copy.
             fs.write(input) { writeUtf8("\uFEFFfirst paragraph\nsecond paragraph 🌿\nlast paragraph\n") }
             assertFailsWith<CacheUnavailable> { LocalTxtImport.import(input.toString(), "Original.txt") }
-            assertEquals("tampered", fs.read(NativeLocalTxt.path(savedBook).toPath()) { readUtf8() })
-            fs.delete(NativeLocalTxt.path(savedBook).toPath())
-            assertFailsWith<CacheUnavailable> { LocalTxtImport.verify(savedBook) }
+            assertEquals("tampered", fs.read(LocalTxtBook.path(savedBook).toPath()) { readUtf8() })
+            fs.delete(LocalTxtBook.path(savedBook).toPath())
+            assertFailsWith<CacheUnavailable> { LocalTxtBook.verify(savedBook) }
             assertEquals(resume, db.nativeResumeDao.get(savedBook.bookUrl))
             assertEquals(listOf(bookmark), db.nativeBookmarkDao.list(savedBook.origin, savedBook.bookUrl))
             Unit
@@ -181,6 +182,7 @@ class LocalTxtImportNativeTest {
             DefaultDataResourceProviders.register(previousResources ?: object : DefaultDataResourceProvider {
                 override fun readResource(name: String): String = error("DefaultDataResourceProviders not registered")
             })
+            NativeLocalBookPolicies.register(previousPolicy)
             LocalBookLocators.register(previousLocator ?: object : LocalBookLocator {
                 override fun getLocalPath(book: Book): String? = error("LocalBookLocators not registered")
                 override fun getReadableFileRef(book: Book): String? = error("LocalBookLocators not registered")

@@ -10,11 +10,15 @@ import io.legado.app.utils.registerRuleRegexForJsonPath
 import io.legado.app.constant.registerNativeAndroidId
 import io.legado.app.data.registerIosAppDbAccessor
 import io.legado.app.data.registerIosDatabaseDriver
+import io.legado.app.data.dao.NativeLocalBookPolicies
 import io.legado.app.data.entities.BaseSource
 import io.legado.app.help.registerNativeExploreKindsCacheProvider
 import io.legado.app.help.registerNativeFileCacheProvider
 import io.legado.app.help.registerNativeSourceCacheProvider
 import io.legado.app.help.book.BookHelpProviders
+import io.legado.app.help.book.IosLocalBookLocator
+import io.legado.app.help.book.LocalBookLocator
+import io.legado.app.help.book.LocalBookLocators
 import io.legado.app.help.book.registerNativeBookStorage
 import io.legado.app.help.book.registerNativeContentProcessorAccessor
 import io.legado.app.help.config.registerIosPreferenceProvider
@@ -108,6 +112,12 @@ internal object EngineHost {
         throw EngineHostRejection(EngineFailure(code, message))
     }
 
+    fun registerLocalBookProviders(fallback: LocalBookLocator = IosLocalBookLocator()) {
+        LocalBookLocators.register(LocalTxtLocator(fallback))
+        // FORK-PATCH(local-txt): Only the native engine admits its app-owned TXT identities.
+        NativeLocalBookPolicies.register(LocalTxtBook)
+    }
+
     fun initialize() {
         if (ready) return
         check(!failed) { "Initialization previously failed; restart the host process" }
@@ -137,7 +147,7 @@ internal object EngineHost {
         registerNativeSourceProviders()
         registerNativeJsEngines(IosImageOps)
         registerNativeWebBookProviders()
-        io.legado.app.help.book.LocalBookLocators.register(LocalTxtLocator(io.legado.app.help.book.IosLocalBookLocator()))
+        registerLocalBookProviders()
         io.legado.app.model.fileBook.registerNativeFileBookAccessor()
         if (runCatching { io.legado.app.help.DefaultDataResourceProviders.get() }.isFailure) {
             io.legado.app.help.DefaultDataResourceProviders.register(object : io.legado.app.help.DefaultDataResourceProvider {

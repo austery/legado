@@ -2,8 +2,6 @@ package io.legado.engine
 
 import io.legado.app.constant.AppPattern
 import io.legado.app.data.AppDatabaseProviders
-import io.legado.app.data.dao.NativeLocalTxt
-import io.legado.app.model.fileBook.TextFile
 import io.legado.app.data.dao.NativeChapterProjection
 import io.legado.app.data.dao.NativeBodyCoordinates
 import io.legado.app.data.dao.NativeResumeException
@@ -156,7 +154,7 @@ class ReaderEngine {
         val dao = database.nativeShelfDao
         val originalEntry = dao.openBook(oldSourceId, oldBookId)
         val original = originalEntry.book.copy()
-        require(!NativeLocalTxt.owns(original)) { "Local TXT books cannot switch network sources" }
+        LocalTxtBook.requireSourceSwitchAllowed(original)
         val revision = dao.resume(oldBookId)?.revision ?: 0L
         val candidate = book(sourceId, bookId).copy()
         if (candidate.name.trim().isEmpty() || candidate.name.trim() != original.name.trim() ||
@@ -513,8 +511,8 @@ class ReaderEngine {
     private suspend fun repairLocalCatalog(entry: NativeShelfEntry): NativeShelfEntry {
         val key = entry.book.origin to entry.book.bookUrl
         // Do not reread genuine headings in an unchanged, already checked catalog this session.
-        if (!NativeLocalTxt.owns(entry.book) || chapters[key] == entry.chapters) return entry
-        val current = LocalTxtImport.repairStoredCatalog(entry)
+        if (!LocalTxtBook.owns(entry.book) || chapters[key] == entry.chapters) return entry
+        val current = LocalTxtBook.repairStoredCatalog(entry)
         chapters[key] = current.chapters
         return current
     }
@@ -523,7 +521,9 @@ class ReaderEngine {
         shelfSnapshot(book, AppDatabaseProviders.get().appDb.nativeShelfDao.organization().groups)
 
     private suspend fun shelfSnapshot(book: Book, groups: List<BookGroup>) = ShelfBookSnapshot(snapshot(book),
-        if (NativeLocalTxt.owns(book)) "Local TXT" else AppDbProviders.get().bookSourceDao.getBookSource(book.origin)?.bookSourceName ?: "Source deleted",
+        LocalTxtBook.sourceName(book)
+            ?: AppDbProviders.get().bookSourceDao.getBookSource(book.origin)?.bookSourceName
+            ?: "Source deleted",
         book.durChapterTitle.orEmpty(), groups.filter { it.groupId and book.group != 0L }.map { it.groupId.toString() },
         book.getDisplayCover(), newChapterCount(book))
 
@@ -641,7 +641,7 @@ class ReaderEngine {
         completion: (EngineReply) -> Unit): EngineRequest = request(completion, interruptCache = false) {
         val dao = AppDatabaseProviders.get().appDb.nativeShelfDao
         val entry = shelfOperation { dao.openBook(sourceId, bookId) }
-        require(!NativeLocalTxt.owns(entry.book)) { "Local TXT books do not have network updates" }
+        LocalTxtBook.requireNetworkUpdateAllowed(entry.book)
         val capturedSource = source(sourceId)
         val candidate = entry.book.copy(readConfig = entry.book.readConfig?.copy()).also { it.tocHtml = null }
         val expectedCatalog = entry.chapters.map { it.copy() }
@@ -703,7 +703,7 @@ class ReaderEngine {
             if (!reading.canSave || reading.storageNotice.isNotEmpty()) throw CacheUnavailable("Save the chapter safely before adding a bookmark")
             val database = AppDatabaseProviders.get().appDb
             val entry = database.nativeShelfDao.openBook(reading.sourceId, reading.bookId)
-            if (NativeLocalTxt.owns(entry.book)) LocalTxtImport.verify(entry.book)
+            LocalTxtBook.verifyIfOwned(entry.book)
             val chapter = entry.chapters.singleOrNull { it.url == reading.chapter.url && it.index == reading.chapter.index }
                 ?: throw MissingEntity("Chapter identity changed")
             if (BookStorageProviders.get().getContent(entry.book, chapter) != reading.body) {
@@ -762,14 +762,14 @@ class ReaderEngine {
         cacheOnly: Boolean, restore: Boolean, bookmark: NativeBookmark? = null,
         searchHit: CachedChapterHit? = null): EngineReply {
         val book = book(sourceId, bookId)
-        if (NativeLocalTxt.owns(book)) LocalTxtImport.verify(book)
+        LocalTxtBook.verifyIfOwned(book)
         val toc = chapters[sourceId to bookId] ?: throw MissingEntity("Load the table of contents first")
         val position = toc.indexOfFirst { it.url == chapterId }
         if (position < 0) throw MissingEntity("Chapter is not in the catalog")
         val chapter = toc[position]
         val saved = AppDatabaseProviders.get().appDb.nativeResumeDao.get(bookId)
         // An owned TXT body always comes from the verified file, so an altered cache cannot supply anchors.
-        val cached = if (NativeLocalTxt.owns(book)) null
+        val cached = if (LocalTxtBook.owns(book)) null
             else BookStorageProviders.get().getContent(book, chapter)?.takeIf { it.isNotEmpty() }
         val expected = saved?.takeIf { it.chapterUrl == chapterId }
         val usable = cached?.takeIf {
@@ -779,10 +779,8 @@ class ReaderEngine {
         }
         var storageNotice = ""
         val content = usable ?: run {
-            if (NativeLocalTxt.owns(book)) {
-                TextFile.clear()
-                val localBody = LocalTxtImport.readBody(book, chapter)
-                if (localBody.isEmpty()) throw CacheUnavailable("TXT chapter is empty")
+            if (LocalTxtBook.owns(book)) {
+                val localBody = LocalTxtBook.readChapter(book, chapter)
                 validateBookmarkBody(bookmark, localBody)
                 if (searchHit != null && !cachedSearch.matches(searchHit, localBody)) throw CacheUnavailable("Search result no longer matches this chapter")
                 try {
@@ -890,7 +888,7 @@ class ReaderEngine {
             val entry = AppDatabaseProviders.get().appDb.nativeShelfDao.openBook(reading.sourceId, reading.bookId)
             if (NativeChapterProjection.from(entry.book) != reading.projection)
                 throw StaleReading("Shared reading chapter state changed")
-            if (NativeLocalTxt.owns(entry.book)) LocalTxtImport.verify(entry.book)
+            LocalTxtBook.verifyIfOwned(entry.book)
             val chapter = entry.chapters.singleOrNull { it.url == reading.chapter.url && it.index == reading.chapter.index }
                 ?: throw StaleReading("Chapter identity changed")
             if (BookStorageProviders.get().getContent(entry.book, chapter) != reading.body)
@@ -941,7 +939,8 @@ class ReaderEngine {
     }
     private fun book(sourceId: String, bookId: String): Book =
         books[sourceId to bookId] ?: throw MissingEntity("Search for this book in the current session first")
-    private fun snapshot(book: Book) = BookSnapshot(book.origin, book.bookUrl, book.name, book.author, book.intro.orEmpty(), NativeLocalTxt.owns(book))
+    private fun snapshot(book: Book) =
+        BookSnapshot(book.origin, book.bookUrl, book.name, book.author, book.intro.orEmpty(), isLocal = LocalTxtBook.owns(book))
     private fun snapshot(sourceId: String, chapter: BookChapter) =
         ChapterSnapshot(sourceId, chapter.bookUrl, chapter.url, chapter.index, chapter.title, chapter.isVolume)
 
