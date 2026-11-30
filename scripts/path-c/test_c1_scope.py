@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import sys
 import unittest
+from unittest.mock import patch
 
 from c1_scope import (ACTIONS_APP_ID, TESTED_CHECKS, changed_paths, check_documents, docs_only, document,
                       newest_suite, plan)
@@ -186,6 +187,112 @@ class ScopeTest(unittest.TestCase):
         head = self.commit()
         with self.assertRaises(subprocess.CalledProcessError):
             plan(self.root, self.event(head), 'pull_request')
+
+    def upstream_with_whitespace(self, path: str) -> str:
+        self.write(path, 'val upstream = 1  \n\n')
+        upstream = self.commit()
+        self.write(path, 'val upstream = 1\n')
+        self.base = self.commit()
+        return upstream
+
+    def test_restoring_upstream_whitespace_passes(self) -> None:
+        path = 'README.md'
+        upstream = self.upstream_with_whitespace(path)
+        self.git('restore', '--source', upstream, '--', path)
+        head = self.commit()
+        with patch('c1_scope.INTEGRATED_UPSTREAM', upstream):
+            mode, paths, _ = plan(self.root, self.event(head), 'pull_request')
+        self.assertEqual((mode, paths), ('docs', [path]))
+
+    def test_new_fork_path_with_whitespace_fails_even_with_verified_upstream(self) -> None:
+        upstream = self.upstream_with_whitespace('src/main.kt')
+        self.write('src/fork with spaces.kt', 'val fork = 1  \n')
+        head = self.commit()
+        with patch('c1_scope.INTEGRATED_UPSTREAM', upstream):
+            with self.assertRaises(subprocess.CalledProcessError) as error:
+                plan(self.root, self.event(head), 'pull_request')
+        self.assertIn(b'src/fork with spaces.kt:1: trailing whitespace.', error.exception.output)
+
+    def test_mixed_upstream_and_fork_path_with_new_whitespace_fails(self) -> None:
+        path = 'src/main.kt'
+        upstream = self.upstream_with_whitespace(path)
+        self.write(path, 'val upstream = 1\nval fork = 2\n')
+        self.base = self.commit()
+        self.write(path, 'val upstream = 1\nval fork = 2\nval newFork = 3  \n')
+        head = self.commit()
+        with patch('c1_scope.INTEGRATED_UPSTREAM', upstream):
+            with self.assertRaises(subprocess.CalledProcessError) as error:
+                plan(self.root, self.event(head), 'pull_request')
+        self.assertIn(b'src/main.kt:3: trailing whitespace.', error.exception.output)
+
+    def test_upstream_blob_with_changed_mode_is_checked(self) -> None:
+        path = 'src/main.kt'
+        upstream = self.upstream_with_whitespace(path)
+        self.git('restore', '--source', upstream, '--', path)
+        (self.root / path).chmod(0o755)
+        head = self.commit()
+        with patch('c1_scope.INTEGRATED_UPSTREAM', upstream):
+            with self.assertRaises(subprocess.CalledProcessError) as error:
+                plan(self.root, self.event(head), 'pull_request')
+        self.assertIn(b'src/main.kt:1: trailing whitespace.', error.exception.output)
+
+    def test_unverified_upstream_falls_back_to_full_diff(self) -> None:
+        path = 'src/main.kt'
+        upstream = self.upstream_with_whitespace(path)
+        self.git('restore', '--source', upstream, '--', path)
+        head = self.commit()
+        self.git('update-ref', 'refs/remotes/origin/master', head)
+        self.git('tag', '--no-sign', '-a', 'fake-upstream', upstream, '-m', 'fixture')
+        for pin in ('', 'f' * 40, self.git('rev-parse', f'{head}:{path}'),
+                    self.git('rev-parse', 'fake-upstream'), 'refs/remotes/origin/master', head):
+            with self.subTest(pin=pin), patch('c1_scope.INTEGRATED_UPSTREAM', pin):
+                with self.assertRaises(subprocess.CalledProcessError) as error:
+                    plan(self.root, self.event(head), 'pull_request')
+                self.assertEqual(error.exception.cmd, ['git', 'diff', '--check', self.base, head])
+                self.assertIn(b'src/main.kt:1: trailing whitespace.', error.exception.output)
+
+    def test_rename_destination_uses_its_own_upstream_path(self) -> None:
+        old, new = 'src/fork.kt', 'src/upstream name.kt'
+        common = '// Unchanged lines for rename detection.\n' * 10
+        self.write(new, common + 'val upstream = 1  \n\n')
+        upstream = self.commit()
+        self.write(new, common + 'val upstream = 1\n')
+        self.git('mv', new, old)
+        self.base = self.commit()
+        self.git('mv', old, new)
+        self.git('restore', '--source', upstream, '--', new)
+        head = self.commit()
+        self.assertRegex(self.git('diff', '--name-status', '-M', self.base, head),
+                         r'^R\d+\tsrc/fork\.kt\tsrc/upstream name\.kt$')
+        with patch('c1_scope.INTEGRATED_UPSTREAM', upstream):
+            mode, paths, _ = plan(self.root, self.event(head), 'pull_request')
+            self.assertEqual(mode, 'regression')
+            self.assertEqual(set(paths), {old, new})
+            self.write(new, common + 'val upstream = 1\nval fork = 2  \n')
+            head = self.commit()
+            with self.assertRaises(subprocess.CalledProcessError) as error:
+                plan(self.root, self.event(head), 'pull_request')
+        self.assertIn(b'src/upstream name.kt:12: trailing whitespace.', error.exception.output)
+
+    def test_remaining_paths_are_literal(self) -> None:
+        upstream_path = 'src/fork with spaces.kt'
+        upstream = self.upstream_with_whitespace(upstream_path)
+        self.git('restore', '--source', upstream, '--', upstream_path)
+        self.write('src/[f]ork with spaces.kt', 'val fork = 1\n')
+        head = self.commit()
+        with patch('c1_scope.INTEGRATED_UPSTREAM', upstream):
+            self.assertEqual(plan(self.root, self.event(head), 'pull_request')[0], 'regression')
+
+    def test_empty_whitespace_selection_skips_diff_check(self) -> None:
+        path = 'src/main.kt'
+        upstream = self.upstream_with_whitespace(path)
+        self.git('restore', '--source', upstream, '--', path)
+        (self.root / 'README.md').unlink()
+        head = self.commit()
+        with patch('c1_scope.INTEGRATED_UPSTREAM', upstream), \
+                patch('c1_scope.subprocess.check_output', wraps=subprocess.check_output) as commands:
+            self.assertEqual(plan(self.root, self.event(head), 'pull_request')[1], ['README.md', path])
+        self.assertFalse(any('--check' in call.args[0] for call in commands.call_args_list))
 
     def test_cli_failed_docs_still_skip_heavy_jobs_but_fail_the_scope_job(self) -> None:
         for text, passed in (('# Updated\n', True), ('# Reader\n[bad](absent.md)\n', False)):

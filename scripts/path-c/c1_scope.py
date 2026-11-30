@@ -12,6 +12,8 @@ from urllib.parse import quote, unquote, urlsplit
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[2]
+# KMP upstream integrated in PR #100 (fa1f75a00219).
+INTEGRATED_UPSTREAM = '52519722d2ae5877012219ec43d6c115062bfd4f'
 DOCUMENTS = frozenset({
     'README.md', 'English.md', 'AGENTS.md', 'docs/VALIDATION.md', 'docs/MAINTENANCE.md',
     'engine-ios/README.md', 'native-ios-app/README.md', 'scripts/path-c/README.md',
@@ -206,6 +208,48 @@ def check_documents(root: Path, paths: Sequence[str], base: str) -> None:
                 check_link(root, root / path, target)
 
 
+def tree_entries(root: Path, revision: str) -> dict[bytes, bytes]:
+    records = git(root, '--no-replace-objects', 'ls-tree', '-rz', '--full-tree', revision)
+    entries = {}
+    for record in records.split(b'\0'):
+        if record:
+            entry, path = record.split(b'\t', 1)
+            entries[path] = entry  # Mode, object type and object ID.
+    return entries
+
+
+def check_whitespace(root: Path, paths: Sequence[str], base: str, head: str) -> None:
+    diff = ('diff', '--check', base, head)
+    pin = INTEGRATED_UPSTREAM
+    try:
+        if (not re.fullmatch(r'[0-9a-f]{40}', pin)
+                or git(root, '--no-replace-objects', 'rev-parse', '--verify', pin + '^{commit}').strip()
+                != pin.encode()):
+            raise ValueError('Invalid integrated upstream commit')
+        git(root, '--no-replace-objects', 'merge-base', '--is-ancestor', pin, base)
+        upstream, current = tree_entries(root, pin), tree_entries(root, head)
+    except (ValueError, subprocess.CalledProcessError):
+        git(root, *diff)
+        return
+
+    remaining = []
+    for path in paths:
+        name = path.encode()
+        entry = current.get(name)
+        if entry is None:  # Deleted paths, including rename sources.
+            continue
+        if entry.split(b' ', 2)[1] == b'blob' and entry == upstream.get(name):
+            continue
+        remaining.append(name)
+    if remaining:
+        # git diff has no --pathspec-from-file. xargs preserves NUL-delimited names
+        # and splits large path lists into command lines that fit the OS limit.
+        subprocess.check_output(
+            ['xargs', '-0', 'git', '--no-replace-objects', '--literal-pathspecs', *diff, '--'],
+            input=b'\0'.join(remaining) + b'\0', cwd=root, stderr=subprocess.PIPE,
+        )
+
+
 def accepted(mode: str, scope: str, engine: str, process: str, trusted: str, execution: str) -> bool:
     if scope != 'success' or trusted != 'true':
         return False
@@ -257,7 +301,7 @@ def plan(root: Path, event: Mapping[str, object], event_name: str,
     if on_classified is not None:
         on_classified(mode)
     check_documents(root, paths, base)
-    git(root, 'diff', '--check', base, head)
+    check_whitespace(root, paths, base, head)
     return mode, paths, reason
 
 
