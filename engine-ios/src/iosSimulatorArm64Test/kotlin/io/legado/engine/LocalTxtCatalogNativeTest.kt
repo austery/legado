@@ -138,8 +138,9 @@ class LocalTxtCatalogNativeTest {
         val opened = shelf.openBook(identity, identity)
         assertEquals(book, opened.book)
         assertEquals(listOf(chapter), opened.chapters)
-        assertEquals(path.toString(), LocalBookLocators.get().getLocalPath(opened.book))
-        assertEquals(path.toString(), LocalBookLocators.get().getReadableFileRef(opened.book))
+        // The simulator temp root is reached through the /var -> /private/var symlink; compare the resolved file.
+        assertEquals(fs.canonicalize(path), fs.canonicalize(assertNotNull(LocalBookLocators.get().getLocalPath(opened.book)).toPath()))
+        assertEquals(fs.canonicalize(path), fs.canonicalize(assertNotNull(LocalBookLocators.get().getReadableFileRef(opened.book)).toPath()))
         assertEquals(chapter.end, LocalTxtBook.verify(opened.book))
         assertEquals(body, LocalTxtBook.readChapter(opened.book, opened.chapters.single()))
         assertEquals(book, db.bookDao.getBook(identity))
