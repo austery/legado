@@ -331,6 +331,8 @@ class ScopeTest(unittest.TestCase):
             output.write_text('')
             event.write_text(json.dumps(self.event(head)))
             environment = {key: value for key, value in os.environ.items() if key != 'GITHUB_STEP_SUMMARY'}
+            # c1_scope imports fork_patches; keep its bytecode cache out of the next fixture commit.
+            environment['PYTHONDONTWRITEBYTECODE'] = '1'
             result = subprocess.run([sys.executable, str(self.root / 'scripts/path-c/c1_scope.py'), 'plan'],
                 env={**environment, 'GITHUB_EVENT_NAME': 'pull_request', 'GITHUB_EVENT_PATH': str(event),
                      'GITHUB_OUTPUT': str(output)}, capture_output=True, text=True, timeout=10)
@@ -469,6 +471,7 @@ class ScopeTest(unittest.TestCase):
             output.write_text('')
             event.write_text(json.dumps(self.event(head, 'push')))
             environment = {key: value for key, value in os.environ.items() if key != 'GITHUB_STEP_SUMMARY'}
+            environment['PYTHONDONTWRITEBYTECODE'] = '1'  # See the pull_request CLI test above.
             result = subprocess.run([sys.executable, str(self.root / 'scripts/path-c/c1_scope.py'), 'plan'],
                 env={**environment, 'GITHUB_EVENT_NAME': 'push', 'GITHUB_EVENT_PATH': str(event),
                      'GITHUB_OUTPUT': str(output), 'GITHUB_REPOSITORY': 'owner/repo', 'GITHUB_TOKEN': 'fixture',
