@@ -106,9 +106,9 @@ Lei's global `PERSONAL-REPO-AUTOMATION.md` (global-skills `54322db`) defines:
   gates.
 
 This file maps those terms onto this repository and sets the review depth for
-each class. It grants no merge authority. [`AGENTS.md`](../../AGENTS.md) still
-requires Lei's explicit approval for every PR merge (see
-[Prerequisites](#prerequisites-before-automatic-merge)).
+each class. [`AGENTS.md`](../../AGENTS.md) sets Lei's approval as the default for
+each PR. Apply the narrow exception only if all
+[automatic merge prerequisites](#prerequisites-before-automatic-merge) hold.
 
 Evidence in this file was read at `native-reader` `e74d8a07c` on 2026-11-08.
 Re-check a cited path when it has changed since.
@@ -686,14 +686,16 @@ Review models and commands are pinned in global-skills
   `RISK-REVIEW.md`: Codex for Claude Code's work, `reviewer` for Codex's work.
   If that vendor is unavailable, the author vendor's reviewer runs Risk and the
   PR comment says so.
-- Lei: merge approval (AGENTS.md).
+- Lei: merge approval unless all
+  [automatic merge prerequisites](#prerequisites-before-automatic-merge) hold.
 
 **Controlled Branch, Door Two-way, Structure untouched: L1.**
 
 - The L1 reviews above.
 - The author records consumers and failure propagation per the policy; the
   Risk review verifies that evidence.
-- Lei: merge approval; a decision when author and reviewer disagree.
+- Lei: the same merge approval rule as for Leaf. Stop and ask Lei to decide when
+  the author and reviewer disagree.
 
 **Structure approved.**
 
@@ -775,71 +777,126 @@ the native manual switch already exists (`ReaderEngine.kt:130`,
 
 ## Prerequisites before automatic merge
 
-In this section, **automatic merge** means the policy's standing authorization:
-an agent merges without Lei's approval of that PR. GitHub's **auto-merge** is a
-different setting: it merges a PR when the PR meets its requirements.
+Each PR requires Lei's explicit merge approval by default. The standing
+authorization in `PERSONAL-REPO-AUTOMATION.md` lists `austery/legado`. All global
+gates apply, including the personal-machine restriction. This section adds
+stricter repository gates. Apply the stricter rule if they differ.
 
-Agents read the evidence here on 2026-11-08: the ruleset and repository settings
-from GitHub, and `.github/CODEOWNERS` at `native-reader` `d9845fed3` plus the lines
-for `BackupConfigShared.kt` and `docs/_archive/README.md`, added with this text.
-This evidence is newer than the revision named under
-[Policy and scope](#policy-and-scope).
+Automatic merge under this policy is a guarded merge by an agent after all
+gates pass. GitHub's Auto-merge feature queues a PR until GitHub's requirements
+pass. Use the guarded merge for this exception.
 
-Automatic merge stays off. Reasons:
+### Candidate gates
 
-- **AGENTS.md requires Lei's explicit approval for every merge.** The policy's
-  standing authorization, which replaces the per-PR merge confirmation, cannot
-  apply here until Lei changes `AGENTS.md`. That is Lei's decision, not
-  something this map settles.
-- **What GitHub already enforces.** The ruleset `Protect native-reader` requires:
-  - a PR;
-  - code-owner approval for paths in `.github/CODEOWNERS`;
-  - the status check `C1 engine regression`, with up-to-date branches.
+All of the following must hold:
 
-  A new reviewable commit dismisses a code-owner approval. Other paths need 0
-  approvals, so GitHub's extra approval for unattributed Copilot changes
-  (`require_extra_approval_for_unattributed_changes`) adds none there. The ruleset
-  also blocks deletion and force-push.
-- **What CODEOWNERS covers.** It copies named paths from this map. Change both
-  together. It covers the Structure files and directories listed under
-  [Paths](#paths). It does not cover:
-  - files that [Paths](#paths) names only as a writer or a check site, such as
-    `NativeBookmarkDao.kt`;
-  - the WebDAV, iCloud sync and `IosBackstageWebView.kt` files named under
-    [Not covered by paths](#not-covered-by-paths-treat-as-unknown).
+1. **Scope and recovery.** Production changes stay within the native iOS
+   frontend. New independent tests for that frontend and non-policy
+   documentation fixes can also qualify. Door is Two-way. Radius is Leaf or
+   controlled Branch. For a controlled Branch, record direct and transitive
+   callers, the failure range and what contains it, and the recovery method,
+   evidence and cost. The independent Risk reviewer verifies that record.
+2. **Paths and upstream ownership.** Structure is untouched. No changed path
+   matches [CODEOWNERS](../../.github/CODEOWNERS) or touches an
+   [Always stop](#always-stop-whatever-the-class) item. Exclude upstream
+   integration and every change to an upstream-owned file, including additions,
+   edits, deletions and renames. Record local differences from upstream in
+   `docs/agents/fork-patches.md` and use `scripts/path-c/fork_patches.py` to check
+   the set of upstream patches. For this exception, verify that the registered
+   patch set stays the same. A change to an already registered upstream file
+   also stops automation.
+3. **Validation.** All required C1 checks pass on the same PR head SHA that the
+   reviewers assessed, including `C1 engine regression`. Apply the C1 mode
+   and evidence requirements in [the validation map](../VALIDATION.md). Record
+   any other validation required for the change. A passing C1 from a prior
+   head leaves this gate open.
+4. **Independent review.** Complete the applicable Standards and Spec reviews
+   and close the global intent, evidence and complexity gates. Require an
+   independent Risk review from a vendor different from the author, following
+   `PERSONAL-REPO-AUTOMATION.md` and `RISK-REVIEW.md`. On the pinned base and
+   head SHAs it must return `automation: proceed` and `stop_reasons: []`. The
+   same-vendor fallback supports review for Lei's decision only. Stay within
+   the global repair and re-review cap of three rounds and apply its stop and
+   closure rules.
+5. **PR identity.** Verify that the `austery-code-agent` GitHub App created the
+   PR. Confirm that the PR author is `app/austery-code-agent`. The App's push
+   alone cannot establish PR authorship.
+6. **Protected merge.** Confirm the [platform prerequisites](#platform-prerequisites-owner-action)
+   and recheck the reviewed base and head immediately before merging.
+   Revalidate and independently review any changed snapshot. Use an atomic
+   expected-head guard, such as `expected_head_sha` or the immediate merge
+   command's `--match-head-commit`. After the call, read back the PR's merged
+   state and merged commit SHA. Treat a queued request or an unconfirmed
+   result as incomplete.
 
-  A PR that changes only those files needs 0 approvals. There, agents and reviewers
-  apply this map's content rules; GitHub does not.
-- **What GitHub leaves open.**
-  - The repository admin role can bypass the ruleset. Lei's account holds that
-    role. Agents do not use the bypass.
-  - The repository setting allows auto-merge. An agent turns it on for a PR only
-    after Lei gives merge approval for that PR's head, and passes that head with
-    `--match-head-commit`.
-  - GitHub's auto-merge pages say that auto-merge turns off when someone without
-    write permission pushes or switches the base branch. They do not say what a
-    push with write permission does, or that GitHub rechecks that head at merge.
-    So a new head voids the approval: turn auto-merge off before a push, then ask
-    Lei to approve the new head.
-  - GitHub enforces an approval from the `austery` account, not Lei's decision. An
-    agent session signed in with that account can approve a PR. Agents do this
-    only when Lei explicitly tells them to.
-- **What is missing:**
-  - Conditions that depend on a diff's content. CODEOWNERS matches whole paths,
-    so agents and reviewers still apply the content conditions in this map;
-    GitHub does not enforce them.
-  - A PR can change the check that judges it. `c1-engine.yml` runs on
-    `pull_request` from the PR's own revision, on the self-hosted runner. A
-    passing C1 alone does not prove the verifier is unchanged. For verifier paths
-    in CODEOWNERS, the guard is Lei's approval, not an automatic check.
-  - Agent identity. A GitHub App is installed for agent writes, but it has no
-    Workflows permission. Workflow pushes still go through Lei's account. Agents
-    open PRs with the App, because GitHub does not count an author's own approval.
-    A PR opened from Lei's account cannot get code-owner approval without the
-    bypass.
-  - Runner reliability. The C1 runner shares this Mac with local work and with
-    another repository's runner. `scripts/ci/ci-machine-lock.sh` serializes heavy
-    CI jobs; local fixture work can still take the fixture ports and fail CI.
-  - `docs/agents/` is not on the docs-only allowlist in `c1_scope.py`, so
-    changes to this map run full C1. Its links are checked by
-    `scripts/path-c/doc_links.py`, which C1 runs in every mode.
+If any condition fails or remains uncertain, stop and bring the PR to Lei for
+an explicit decision.
+
+### Examples
+
+- **Candidates when every gate passes.** Copy or styling confined to one
+  `native-ios-app` screen (Leaf) with model calls, selection, pagination and
+  saved state intact. A new independent frontend test that runs under the
+  existing verifier, keeps existing coverage intact and lives outside
+  CODEOWNERS paths. A typo fix in a repository-owned, non-policy document.
+- **Lei approval required.** Any shared engine change in `data/`, `core/` or
+  `foundation/`, any Room or persistence change, any reading-coordinate or
+  save-path change, any engine export, upstream integration, verification
+  scripts, workflows, signing and release changes. CODEOWNERS covers new
+  files in the listed test directories, including `native-ios-app/Tests/`
+  and `native-ios-app/UITests/`. New tests there still require Lei's
+  approval. So does a new UI journey that changes the verifier path
+  `scripts/path-c/reader_ui_ci.py`.
+
+### Platform prerequisites (owner action)
+
+The recorded rules for `Protect native-reader` require a PR and include the
+settings below. The earlier platform evidence was collected on 2026-11-08.
+Lei must confirm the effective rules for `native-reader` before activating
+this exception.
+
+- **`require_code_owner_review`.** Keep it enabled. GitHub requires code-owner
+  approval for any matching path and dismisses stale approvals on a new
+  reviewable commit under the recorded rules. Keep CODEOWNERS and this map
+  aligned. CODEOWNERS matches paths and cannot enforce content rules. For
+  example, it leaves `NativeBookmarkDao.kt`, WebDAV, iCloud sync and
+  `IosBackstageWebView.kt` outside the named paths. Apply the map's rules to
+  those changes.
+- **`require_extra_approval_for_unattributed_changes`.** GitHub can require a
+  separate approval when it flags a change as unattributed. The App's PR
+  authorship alone is insufficient evidence that this gate will clear. Lei
+  first checks whether commits attributed to the App on an App-authored PR
+  satisfy attribution without an extra approval. If GitHub confirms that this
+  is sufficient, use App identity for both commit and PR authorship and keep
+  the setting. If attribution still requires a separate approval, Lei can
+  disable only that extra approval setting to activate the exception. Confirm
+  that a qualifying App PR can use the protected merge path without a human
+  approval or a bypass.
+- **Strict `C1 engine regression`.** Keep the check required and keep the
+  up-to-date branch requirement enabled. If the base advances, refresh the
+  candidate, review the resulting snapshot and obtain current C1 results
+  before merging. `c1-engine.yml` runs from the PR revision. A green check alone
+  cannot establish that the verifier stayed intact. Apply the verifier
+  exclusions above even when the check is green.
+
+Until Lei confirms these platform prerequisites, use the candidate gates only
+to identify PRs for expedited explicit approval. The standing exception remains
+inactive.
+
+Keep the recorded safeguards for both merge paths:
+
+- The ruleset blocks deletion and force-push. Agents use the protected merge
+  path without the repository admin bypass. GitHub records an approval from
+  `austery` as an account action. An agent may submit it only on Lei's explicit
+  instruction.
+- GitHub's native Auto-merge feature is optional. Use it only with Lei's
+  explicit approval of the PR head and pass `--match-head-commit` when
+  enabling it. Turn it off before pushing a new head and obtain fresh approval
+  for that head.
+- The App used for agent writes has no Workflows permission. The workflow
+  write path through Lei's account stays outside this exception. GitHub
+  does not count a PR author's own approval toward code-owner review.
+- Heavy C1 jobs share the local runner with other work.
+  `scripts/ci/ci-machine-lock.sh` serializes heavy CI jobs, but local fixture work
+  can still take their ports. Eligible documentation-only changes use the
+  docs-only C1 mode. `scripts/path-c/doc_links.py` checks links in every mode.
