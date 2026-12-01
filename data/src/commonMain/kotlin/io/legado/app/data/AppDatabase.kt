@@ -58,6 +58,7 @@ import io.legado.app.data.entities.TxtTocRule
  * - DatabaseMigrations (80..83 手写 Migration) 在 commonMain, 各端 actual 只提供 Migration 子类
  *   (官方 room3 的 migrate 是 suspend, 鸿蒙 CPF fork 不是)
  */
+// FORK-PATCH(B16): Register the native identity, resume and bookmark tables and the fork migration chain.
 @Database(
     version = 92,
     exportSchema = true,

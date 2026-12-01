@@ -33,6 +33,7 @@ import kotlin.coroutines.EmptyCoroutineContext
 @Suppress("unused")
 object SharedCookieStore : CookieStoreBase(), CookieStoreProvider {
 
+    // FORK-PATCH(B27): Serialize cookie updates so concurrent responses preserve each other's changes.
     // Protect complete read/merge/write operations, including inherited callbacks.
     // Reentrant locking permits getCookie -> removeCookie -> setCookie and hot reads.
     private val cookieMutationLock = SynchronizedObject()

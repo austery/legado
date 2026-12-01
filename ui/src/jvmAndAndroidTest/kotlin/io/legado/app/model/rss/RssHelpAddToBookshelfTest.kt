@@ -41,6 +41,7 @@ class RssHelpAddToBookshelfTest {
         driver.close()
     }
 
+    // FORK-PATCH(B72): Check that blank-author RSS books from different feeds retain independent catalogs and progress.
     @Test
     fun `missing author feeds preserve independent progress and catalogs`() = runBlocking {
         insertSource("rss://a")

@@ -92,7 +92,7 @@ abstract class BookDao {
     @Query("SELECT * FROM books WHERE bookUrl = :bookUrl")
     abstract suspend fun getBook(bookUrl: String): Book?
 
-    // FORK-PATCH(book-identity)
+    // FORK-PATCH(B18): Use exact book identity for shared shelf writes and reject ambiguous title-author matches.
     @Query("SELECT * FROM books WHERE name = :name and author = :author")
     protected abstract suspend fun matchingBooks(name: String, author: String): List<Book>
 

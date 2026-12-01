@@ -341,6 +341,7 @@ fun KotlinDependencyHandler.sharedJvmAndroidDeps() {
     api(sharedLibs.findLibrary("injekt-core").get())
 }
 
+// FORK-PATCH(B14): Run the upstream desktop URI contract in the C1 JVM suite.
 // Execute the upstream desktop URI contract suite in C1's existing JVM task.
 // Stage only this file so unrelated desktop dependencies do not enter :data.
 val stageUpstreamUriTests = tasks.register<Sync>("stageUpstreamUriTests") {

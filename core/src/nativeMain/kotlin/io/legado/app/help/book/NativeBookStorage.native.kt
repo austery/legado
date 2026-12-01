@@ -92,7 +92,7 @@ class NativeBookStorage(
 
     override fun saveText(book: Book, chapter: BookChapter, text: String) {
         if (text.isEmpty()) return
-        // FORK-PATCH(atomic-chapter-write): Verify the staged and published chapter bytes.
+        // FORK-PATCH(B13): Verify the staged and published chapter bytes.
         AtomicChapterWriter().write(resolveChapterFile(book, chapter).toPath(), text)
     }
 

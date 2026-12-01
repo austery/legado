@@ -61,6 +61,7 @@ object NativeRegexReplacer : RegexReplacer {
                 Coroutine.async(executeContext = Dispatchers.IO) {
                     val job = launch {
                         try {
+                            // FORK-PATCH(B50): Observe coroutine cancellation before native regex replacement starts.
                             coroutineContext.ensureActive()
                             val result = if (isJs) {
                                 // isJs 路径: 循环外建共享作用域, 逐匹配注入 result 求值

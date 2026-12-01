@@ -182,6 +182,7 @@ object DefaultRuleRegex : RuleRegex {
         val regex = compileOrThrow(pattern, multiline)
         val text = source.toString()
         return if (replaceFirst) {
+            // FORK-PATCH(B54): Use standard first-match substitution in the shared regex fallback.
             text.replaceFirst(regex, replacement)
         } else {
             text.replace(regex, replacement)

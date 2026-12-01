@@ -66,6 +66,7 @@ class EpubParserTest {
             """<img src="../Images/cover.jpg"/>""",
             """<svg><image xlink:href="../Images/cover.jpg"/></svg>""",
         )) {
+            // FORK-PATCH(B51): Cover EPUB 2 guide-based cover lookup and keep root entries in generated test archives.
             val book = parse(
                 manifest = """
                     <item id="chapter" href="chapter.xhtml" media-type="application/xhtml+xml"/>

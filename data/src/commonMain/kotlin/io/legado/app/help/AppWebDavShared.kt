@@ -457,7 +457,7 @@ object AppWebDavShared {
      */
     @Throws(Exception::class)
     suspend fun backUpWebDav(fileName: String) {
-        // FORK-PATCH(backup-upload-result): A skipped upload must fail for a remote-only backup.
+        // FORK-PATCH(B22): A skipped upload must fail for a remote-only backup.
         uploadBackupArchive(::isNetworkAvailable, { authorization }) { auth ->
             val putUrl = "$rootWebDavUrl$fileName"
             WebDav(putUrl, auth, dynamicAuth).upload(BackupShared.zipFilePath)

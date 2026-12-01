@@ -268,6 +268,7 @@ val syncIosVersion = tasks.register("syncIosVersion") {
     }
 }
 
+// FORK-PATCH(B11): Use the C1-owned simulator and refresh device test evidence on each run.
 // CI owns this simulator; never let the test task select an existing user device.
 val c1NativeSimulator = providers.environmentVariable("C1_NATIVE_SIMULATOR")
 subprojects {

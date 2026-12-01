@@ -26,6 +26,7 @@ internal actual fun migration82To83(): Migration = object : Migration(82, 83) {
     }
 }
 
+// FORK-PATCH(B43): Expose the fork identity and resume migrations to JVM and Android Room.
 internal actual fun migration88To89(): Migration = object : Migration(88, 89) {
     override suspend fun migrate(connection: SQLiteConnection) {
         DatabaseMigrationsData.migrate88To89(connection)

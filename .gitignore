@@ -21,6 +21,7 @@ package-lock.json
 .proxyai
 /.mimocode/.cron-lock
 
+# FORK-PATCH(B02): Track reviewed docs while keeping raw local evidence ignored.
 # Publish reviewed documents and sanitized evidence summaries; keep raw evidence local.
 /docs/*
 !/docs/evidence/

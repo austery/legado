@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.map
 @Dao
 interface BookSourceDao {
 
+    // FORK-PATCH(B19): Reject stale import previews and update source groups in a single transaction.
     /** Compare and replace in one Room transaction; a stale preview never overwrites edits. */
     @Transaction
     suspend fun importReviewed(expected: Map<String, BookSource?>, replacements: List<BookSource>) {

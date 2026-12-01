@@ -276,6 +276,7 @@ class BookshelfViewModel {
                     // catch 是终结性操作: 捕获后流结束、job 摘除, 此后由下次流重启
                     // (selectGroup/upSort/setBookshelfActive) 恢复订阅 (对齐原版 catch 打日志语义)
                     AppLog.put("书架书籍数据加载出错 groupId=$groupId", it)
+                // FORK-PATCH(B68): Use one shelf comparator in Compose and the Swift-callable engine.
                 }.map { list -> sortShelfBooks(list, sortOf(groupId)) }
                     // debounce(100) 与拆分前完全一致: 曾试过"首发射直通 + 后续 100ms 聚合",
                     // 但实测对启动那 470ms 首绘没有可测影响, 而本文件是桌面/iOS/鸿蒙三端共用的

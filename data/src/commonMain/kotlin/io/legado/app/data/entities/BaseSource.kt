@@ -303,6 +303,7 @@ interface BaseSource : JsExtensionsCommon {
     fun evalJS(jsStr: String, bindingsConfig: JsBindings.() -> Unit = {}): Any? {
         // 空字符串早返回，避免不必要的编译执行开销
         if (jsStr.isBlank()) return null
+        // FORK-PATCH(B20): Run source JavaScript in the active engine operation context.
         val coroutineContext = try {
             JsEngines.get().currentContextNonNull().coroutineContext
         } catch (_: IllegalStateException) {

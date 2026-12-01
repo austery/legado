@@ -77,6 +77,7 @@ object BookChapterList {
                         coroutineContext = currentCoroutineContext()
                     )
                     val res = analyzeUrl.getStrResponseAwait() //控制并发访问
+                    // FORK-PATCH(B32): Apply caller response validation before parsing initial and paginated tables of contents.
                     currentCoroutineContext()[WebBookResponsePolicy]?.validate?.invoke(res)
                     res.body?.let { nextBody ->
                         chapterData = analyzeChapterList(

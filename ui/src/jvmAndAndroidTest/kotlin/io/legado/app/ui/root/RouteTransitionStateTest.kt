@@ -362,6 +362,7 @@ class RouteTransitionStateTest {
         assertFalse(completed)
         assertNull(state.resolve(stack))
 
+        // FORK-PATCH(B74): Check that a completed back gesture updates the live stack and retains its drag position.
         // A completed drag pops the live stack; the animation retains the finger position.
         state.driveInteractiveBack(
             gesture = flow {

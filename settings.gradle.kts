@@ -93,5 +93,6 @@ if (enableIosTarget || enableOhosTarget) {
     include(":modules:charset-native")
 }
 
+// FORK-PATCH(B60): Include the Swift-callable iOS engine in the Gradle build.
 // Independent Swift-callable iOS runtime.
 include(":engine-ios")
