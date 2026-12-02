@@ -12,8 +12,10 @@ Keep the tested upstream revision and recovery boundary explicit.
 
 For feature or upgrade slices, use the [H1/H2 Issue contract](.github/ISSUE_TEMPLATE/03-bounded-slice.md)
 and [current maintenance baseline](docs/MAINTENANCE.md). Record the owner's H1 before
-implementation and leave H2 pending until the owner assesses the result. All merges
-require Lei's explicit approval for the PR; plan approval is not merge approval.
+implementation and leave H2 pending until the owner assesses the result. Each PR
+requires Lei's explicit merge approval by default. Before merging without it, apply
+the [automatic merge prerequisites](docs/agents/impact-radius.md#prerequisites-before-automatic-merge).
+H1 approval authorizes implementation only.
 
 Before publishing a PR that closes a task, follow the task closeout in
 `~/Documents/global-skills/agents/DOC-LIFECYCLE.md`. Archive: `docs/_archive/`. Link
