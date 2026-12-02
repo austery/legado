@@ -302,7 +302,7 @@ suspend fun Book.toggleBookshelfCore(
 )
 suspend fun Book.requireNoConflictingShelfBook() {
     if (!isRemoteVideo) return
-    // FORK-PATCH(book-identity): Check all exact matches, including blank authors.
+    // FORK-PATCH(B25): Check all exact matches, including blank authors.
     if (!AppDbProviders.get().bookDao.hasConflictingBook(name, author, bookUrl)) return
     throw io.legado.app.exception.NoStackTraceException(
         "书架已有同名同作者的另一来源视频, 不能同时上架"

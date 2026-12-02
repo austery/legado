@@ -641,6 +641,7 @@ object NativeJsEngine : JsEngine {
     internal fun currentScope(): NativeJsScope? = threadLocalScope
 
     /** Bind top-level source scripts too; nested calls borrow and restore their existing scope. */
+    // FORK-PATCH(B48): Bind top-level native JavaScript to its operation and restore nested scopes.
     override fun <T> runScriptWithContext(context: CoroutineContext, block: () -> T): T {
         val previousScope = threadLocalScope
         val scope = previousScope ?: (createStandaloneScope() as NativeJsScope)

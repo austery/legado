@@ -10,8 +10,10 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from c1_scope import (ACTIONS_APP_ID, TESTED_CHECKS, changed_paths, check_documents, docs_only, document,
-                      newest_suite, plan)
+from c1_scope import (ACTIONS_APP_ID, INTEGRATED_UPSTREAM, TESTED_CHECKS, changed_paths, check_documents,
+                      docs_only, document, newest_suite, plan)
+from fork_patches import ForkPatchError
+from test_fork_patches import EMPTY_LEDGER, LEDGER, row
 
 FULL = {name: (index + 1, 'success') for index, name in enumerate(TESTED_CHECKS)}
 GATE, ENGINE = TESTED_CHECKS
@@ -29,10 +31,18 @@ class ScopeTest(unittest.TestCase):
         self.git('init', '-q')
         self.git('config', 'user.email', 'c1-fixture@example.invalid')
         self.git('config', 'user.name', 'C1 Fixture')
+        self.git('commit', '--allow-empty', '-qm', 'integrated upstream')
+        upstream = self.git('rev-parse', 'HEAD')
+        pin = patch('c1_scope.INTEGRATED_UPSTREAM', upstream)
+        pin.start()
+        self.addCleanup(pin.stop)
+        self.write(LEDGER, EMPTY_LEDGER)
         self.write('README.md', '# Reader\n\nOriginal.\n')
         self.write('docs/architecture/guide.md', '# Guide\n')
         self.write('src/main.kt', 'val x = 1\n')
-        self.write('scripts/path-c/c1_scope.py', Path(__file__).with_name('c1_scope.py').read_text())
+        self.write('scripts/path-c/c1_scope.py',
+                   Path(__file__).with_name('c1_scope.py').read_text().replace(INTEGRATED_UPSTREAM, upstream))
+        self.write('scripts/path-c/fork_patches.py', Path(__file__).with_name('fork_patches.py').read_text())
         self.base = self.commit()
 
     def git(self, *args: str) -> str:
@@ -94,6 +104,20 @@ class ScopeTest(unittest.TestCase):
     def test_agent_guidance_non_markdown_requires_full_regression(self) -> None:
         for path in ('docs/agents/radius.json', 'docs/agents/check.py', 'docs/agentsx/notes.md'):
             self.assertFalse(document(path), path)
+
+    def test_plan_checks_the_committed_ledger_in_every_mode(self) -> None:
+        self.write('README.md', '# Updated\n')
+        self.write(LEDGER, EMPTY_LEDGER + row('README.md', marker='sidecar'))
+        head = self.commit()
+        self.write(LEDGER, EMPTY_LEDGER)
+        for payload, name in ((self.event(head), 'pull_request'), ({}, 'workflow_dispatch'), ({}, 'push')):
+            with self.subTest(name=name), self.assertRaisesRegex(ForkPatchError, 'Stale ledger entry'):
+                plan(self.root, payload, name)
+
+    def test_plan_reports_missing_integrated_upstream(self) -> None:
+        with patch('c1_scope.INTEGRATED_UPSTREAM', 'f' * 40):
+            with self.assertRaisesRegex(ForkPatchError, 'Cannot resolve integrated upstream'):
+                plan(self.root, {}, 'workflow_dispatch')
 
     def test_more_than_api_page_of_paths_is_fully_classified(self) -> None:
         for number in range(105):
@@ -285,7 +309,10 @@ class ScopeTest(unittest.TestCase):
 
     def test_empty_whitespace_selection_skips_diff_check(self) -> None:
         path = 'src/main.kt'
+        (self.root / LEDGER).unlink()
         upstream = self.upstream_with_whitespace(path)
+        self.write(LEDGER, EMPTY_LEDGER + row('README.md', marker='sidecar'))
+        self.base = self.commit()
         self.git('restore', '--source', upstream, '--', path)
         (self.root / 'README.md').unlink()
         head = self.commit()
@@ -304,6 +331,8 @@ class ScopeTest(unittest.TestCase):
             output.write_text('')
             event.write_text(json.dumps(self.event(head)))
             environment = {key: value for key, value in os.environ.items() if key != 'GITHUB_STEP_SUMMARY'}
+            # c1_scope imports fork_patches; keep its bytecode cache out of the next fixture commit.
+            environment['PYTHONDONTWRITEBYTECODE'] = '1'
             result = subprocess.run([sys.executable, str(self.root / 'scripts/path-c/c1_scope.py'), 'plan'],
                 env={**environment, 'GITHUB_EVENT_NAME': 'pull_request', 'GITHUB_EVENT_PATH': str(event),
                      'GITHUB_OUTPUT': str(output)}, capture_output=True, text=True, timeout=10)
@@ -442,6 +471,7 @@ class ScopeTest(unittest.TestCase):
             output.write_text('')
             event.write_text(json.dumps(self.event(head, 'push')))
             environment = {key: value for key, value in os.environ.items() if key != 'GITHUB_STEP_SUMMARY'}
+            environment['PYTHONDONTWRITEBYTECODE'] = '1'  # See the pull_request CLI test above.
             result = subprocess.run([sys.executable, str(self.root / 'scripts/path-c/c1_scope.py'), 'plan'],
                 env={**environment, 'GITHUB_EVENT_NAME': 'push', 'GITHUB_EVENT_PATH': str(event),
                      'GITHUB_OUTPUT': str(output), 'GITHUB_REPOSITORY': 'owner/repo', 'GITHUB_TOKEN': 'fixture',

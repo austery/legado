@@ -49,6 +49,7 @@ import kotlinx.serialization.json.Json
 @Serializable
 @Entity(
     tableName = "books",
+    // FORK-PATCH(B21): Allow distinct books with the same title and author, including a blank author.
     indices = [Index(value = ["name", "author"])]
 )
 data class Book(

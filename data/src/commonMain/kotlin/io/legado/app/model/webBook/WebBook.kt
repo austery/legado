@@ -577,6 +577,7 @@ object WebBook {
             throw tmp ?: e
         }
         val response = res ?: throw tmp!!
+        // FORK-PATCH(B35): Apply caller response validation to the resolved book response before returning it.
         currentCoroutineContext()[WebBookResponsePolicy]?.validate?.invoke(response)
         return response
     }

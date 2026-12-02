@@ -38,6 +38,7 @@ object JvmRuleRegex : RuleRegex {
     ): String {
         val compiled = compileOrThrow(pattern, multiline)
         val text = source.toString()
+        // FORK-PATCH(B46): Use JVM matcher semantics for a first-only rule replacement.
         if (replaceFirst) return compiled.matcher(text).replaceFirst(replacement)
         val matcher = compiled.matcher(text)
         val out = StringBuilder(text.length)

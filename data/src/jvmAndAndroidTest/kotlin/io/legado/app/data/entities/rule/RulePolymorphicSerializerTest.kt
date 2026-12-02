@@ -312,6 +312,7 @@ class RulePolymorphicSerializerTest {
         // descriptor 复用 tSerializer.descriptor, elementsCount 即字段数
         // 这是字段数断言的另一种方式 (kotlinx.serialization 路径, 不依赖反射)
         val searchSerializer = RulePolymorphicSerializer(SearchRule.serializer())
+        // FORK-PATCH(B44): Assert that the delegated rule serializer keeps the underlying descriptor.
         assertEquals(SearchRule.serializer().descriptor, searchSerializer.descriptor)
         val tocSerializer = RulePolymorphicSerializer(TocRule.serializer())
         assertEquals(9, tocSerializer.descriptor.elementsCount,

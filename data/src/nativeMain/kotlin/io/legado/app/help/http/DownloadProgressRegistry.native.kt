@@ -18,6 +18,7 @@ object DownloadProgressRegistry {
 
     /** 注册按 url 的进度监听 (url 与 [KmpRequest.url] 一致), 返回注销函数。 */
     fun addListener(url: String, listener: (bytesRead: Long, total: Long?) -> Unit): () -> Unit {
+        // FORK-PATCH(FP-002): Match native download progress keys across raw and canonical URLs.
         val key = url.canonicalizeUri()
         synchronized(lock) {
             listeners.getOrPut(key) { mutableListOf() }.add(listener)

@@ -11,6 +11,8 @@ from typing import Callable, Mapping, Optional, Sequence
 from urllib.parse import quote, unquote, urlsplit
 from urllib.request import Request, urlopen
 
+from fork_patches import ForkPatchError, check_fork_patches, git, tree_entries
+
 ROOT = Path(__file__).resolve().parents[2]
 # KMP upstream integrated in PR #100 (fa1f75a00219).
 INTEGRATED_UPSTREAM = '8c3e9417dfefd9a582bcec661eaf4d1ae4b19044'
@@ -28,16 +30,12 @@ CheckLookup = Callable[[str], Mapping[str, tuple[int, str]]]
 LINK = re.compile(r'!?\[[^\]\n]*\]\(([^\s)]+)(?:\s+"[^"]*")?\)')
 
 
-def git(root: Path, *args: str) -> bytes:
-    return subprocess.check_output(['git', *args], cwd=root, stderr=subprocess.PIPE)
-
-
 def document(path: str) -> bool:
     parts = PurePosixPath(path).parts
     return (not any(part in ('.', '..') for part in parts)
             and (path in DOCUMENTS or
                  (path.startswith('docs/architecture/') and path.endswith('.md')) or
-                 # Agent guidance; only CODEOWNERS and the link check read it.
+                 # Agent guidance and the fork patch ledger.
                  (path.startswith('docs/agents/') and path.endswith('.md')) or
                  # Markdown issue templates are read only by GitHub's issue form UI.
                  (parts[:-1] == ('.github', 'ISSUE_TEMPLATE') and path.endswith('.md'))))
@@ -208,16 +206,6 @@ def check_documents(root: Path, paths: Sequence[str], base: str) -> None:
                 check_link(root, root / path, target)
 
 
-def tree_entries(root: Path, revision: str) -> dict[bytes, bytes]:
-    records = git(root, '--no-replace-objects', 'ls-tree', '-rz', '--full-tree', revision)
-    entries = {}
-    for record in records.split(b'\0'):
-        if record:
-            entry, path = record.split(b'\t', 1)
-            entries[path] = entry  # Mode, object type and object ID.
-    return entries
-
-
 def check_whitespace(root: Path, paths: Sequence[str], base: str, head: str) -> None:
     diff = ('diff', '--check', base, head)
     pin = INTEGRATED_UPSTREAM
@@ -264,8 +252,12 @@ def accepted(mode: str, scope: str, engine: str, process: str, trusted: str, exe
 def plan(root: Path, event: Mapping[str, object], event_name: str,
          on_classified: Optional[Callable[[str], None]] = None,
          lookup: CheckLookup = github_checks) -> tuple[str, list[str], str]:
+    def unclassified(reason: str) -> tuple[str, list[str], str]:
+        check_fork_patches(root, INTEGRATED_UPSTREAM)
+        return 'regression', [], reason
+
     if event_name == 'workflow_dispatch':
-        return 'regression', [], 'Manual validation always runs full regression'
+        return unclassified('Manual validation always runs full regression')
     try:
         if event_name == 'pull_request':
             request = event['pull_request']
@@ -284,10 +276,10 @@ def plan(root: Path, event: Mapping[str, object], event_name: str,
         paths = changed_paths(root, base, head, False)
         mode = 'docs' if docs_only(root, paths, base, head) else 'regression'
     except (KeyError, subprocess.CalledProcessError) as error:
-        return 'regression', [], f'Comparison unavailable; full regression required ({type(error).__name__})'
+        return unclassified(f'Comparison unavailable; full regression required ({type(error).__name__})')
     except ValueError as error:
         if str(error).startswith(('Missing or invalid', 'Checkout does not', 'Unknown event', 'Invalid pull request')):
-            return 'regression', [], f'{error}; full regression required'
+            return unclassified(f'{error}; full regression required')
         raise
     reason = 'Complete pinned diff classified and documentation checked'
     if mode == 'regression' and event_name == 'push':
@@ -302,6 +294,7 @@ def plan(root: Path, event: Mapping[str, object], event_name: str,
         on_classified(mode)
     check_documents(root, paths, base)
     check_whitespace(root, paths, base, head)
+    check_fork_patches(root, INTEGRATED_UPSTREAM, head)
     return mode, paths, reason
 
 
@@ -336,6 +329,8 @@ def main() -> None:
         if summary:
             with Path(summary).open('a') as stream:
                 stream.write(report)
+    except ForkPatchError as error:
+        raise SystemExit(str(error)) from None
     finally:
         output = os.environ.get('GITHUB_OUTPUT')
         if output:

@@ -17,6 +17,7 @@ object DatabaseMigrations {
 
     val migrations: Array<Migration> by lazy {
         arrayOf(
+            // FORK-PATCH(B17): Migrate book identity and create native resume storage for existing installs.
             migration80To81(), migration81To82(), migration82To83(), migration88To89(), migration89To90()
         )
     }

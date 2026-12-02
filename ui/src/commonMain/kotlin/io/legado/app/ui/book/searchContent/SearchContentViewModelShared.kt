@@ -127,6 +127,7 @@ class SearchContentViewModelShared(
         val mContent = ContentProcessorProviders.get().getContent(
             book, chapter, chapterContent, useReplace = replaceEnabled
         ).toString()
+        // FORK-PATCH(B66): Use the shared literal hit coordinates in the Compose content search.
         val positions = LiteralTextSearch.positions(mContent, query)
         positions.forEachIndexed { index, position ->
             currentCoroutineContext().ensureActive()

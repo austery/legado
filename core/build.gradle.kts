@@ -52,6 +52,7 @@ kotlin {
             }
         }
         iosArm64(configureSignalPosix)
+        // FORK-PATCH(B12): Link simulator tests to QuickJS and SQLite, with a Skiko-free iOS engine dependency graph.
         iosSimulatorArm64 {
             configureSignalPosix()
             binaries.withType<TestExecutable>().configureEach {

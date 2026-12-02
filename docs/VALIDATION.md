@@ -21,6 +21,9 @@ require full regression even when mixed with documents. Complete pinned PR and
 push diffs include both sides of renames/deletions; missing comparison evidence
 requires regression. Manual dispatch always requests full validation.
 
+C1 scope checks the committed [fork patch ledger](agents/fork-patches.md)
+against the pinned upstream and candidate trees in every mode.
+
 Documentation-only changes run routing/gate unit checks, diff whitespace, changed
 inline repository links/anchors and Markdown fences, plus inbound references to
 affected documents. Both heavy jobs are skipped for this mode. The required aggregate

@@ -159,6 +159,7 @@ class XPathEvaluatorPredicateTest {
     private fun idsOf(html: String, xpath: String): List<String> =
         XPathEvaluator.evaluateElements(xpath, Ksoup.parse(html)).map { it.attr("id") }
 
+    // FORK-PATCH(FP-001): Distinguish direct XPath child steps from descendant steps and exclude the context node.
     @Test
     fun childStepsSelectDirectChildrenAndDescendantStepsExcludeTheContext() {
         val nested = Ksoup.parse(

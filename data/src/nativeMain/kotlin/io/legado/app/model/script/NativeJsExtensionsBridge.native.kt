@@ -293,6 +293,7 @@ object NativeJsExtensionsBridge {
             val obj = getObject(handle) ?: return jsUndefined()
             return dispatch(ctxNotNull, obj, methodId, argsArray)
         } catch (t: Throwable) {
+            // FORK-PATCH(B49): Report typed host failures and preserve native JavaScript bridge value conversions.
             try {
                 NativeJsEngine.currentScope()?.coroutineContext?.get(JsHostFailureObserver)?.onFailure?.invoke(t)
             } catch (_: Throwable) {

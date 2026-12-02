@@ -86,6 +86,7 @@ object IosRuleRegex : RuleRegex {
     ): String {
         val text = source.toString()
         val ns = compileOrThrow(pattern, multiline)
+        // FORK-PATCH(B42): Expand named groups using the shared replacement syntax on iOS.
         val names = namedGroups(pattern)
         val out = StringBuilder(text.length)
         var lastEnd = 0

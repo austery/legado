@@ -116,6 +116,7 @@ object BookContent {
                     coroutineContext = currentCoroutineContext()
                 )
                 val res = analyzeUrl.getStrResponseAwait() //控制并发访问
+                // FORK-PATCH(B33): Apply caller response validation before consuming initial and paginated chapter content.
                 currentCoroutineContext()[WebBookResponsePolicy]?.validate?.invoke(res)
                 res.body?.let { nextBody ->
                     contentData = analyzeContent(

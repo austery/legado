@@ -201,6 +201,7 @@ internal class TextFileCore(var book: Book) {
                 var seekPos = 0
                 //进行正则匹配: 经 [RuleRegexes] (带时间上限) —— 模式串是用户配置的目录规则,
                 //native 端 `kotlin.text.Regex` 的匹配按迭代次数递归, 病态规则可把线程栈写穿闪退。
+                // FORK-PATCH(B31): Abort the entire TXT contents scan on a regex timeout.
                 // Abort the complete scan on timeout; a partial TOC can omit earlier text.
                 val matches = RuleRegexes.get().findAll(
                     blockContent, pattern, multiline = true, timeout = TOC_RULE_TIMEOUT

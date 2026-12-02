@@ -59,5 +59,6 @@ serve. Do not contradict upstream's documented
 interface contracts (for example, a provider documented to throw on failure must
 not return a silent default). Edit upstream-owned code only under an approved H1,
 so upgrades stay mechanical.
+Register and mark each upstream file change in the [fork patch ledger](docs/agents/fork-patches.md).
 Policy and reasons:
 [ADR-001](docs/architecture/decisions/ADR-001-native-experience-and-upstream-ownership.md#owner-confirmed-policy-round-1-2026-10-13).

@@ -108,6 +108,7 @@ const val SEARCH_LAYOUT_SOURCE_GROUP = 0x20
  * 网络在每源 [Mutex] 外，提交只在短临界区。单源重搜、暂停恢复与主链复用
  * [fetchSourcePage]/[applyOutcome]，不存在第二份 HTTP/错误分支。
  */
+// FORK-PATCH(B34): Keep per-source candidates and page outcomes through search publication, paging and cancellation.
 class SearchModel(
     private val scope: CoroutineScope,
     private val callBack: CallBack,

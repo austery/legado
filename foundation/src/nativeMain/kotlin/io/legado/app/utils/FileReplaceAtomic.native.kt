@@ -26,6 +26,7 @@ import okio.use
  */
 fun replaceFileAtomically(src: File, dst: File) {
     dst.parentFile?.mkdirs()
+    // FORK-PATCH(B57): Give each native atomic replacement its own backup path.
     val backup = siblingOf(dst, "." + randomUUIDString() + REPLACE_BACKUP_SUFFIX)
     if (!src.renameTo(dst)) {
         if (!dst.exists()) {

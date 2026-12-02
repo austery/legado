@@ -91,6 +91,7 @@ class SharedCookieJarBridge : CookieJarBridge {
         }
 
         if (persistent.isNotEmpty()) {
+            // FORK-PATCH(B26): Pass the full response URL to cookie domain canonicalization.
             // The store accepts a full URL and canonicalizes its own domain.
             store.replaceCookie(url.toString(), persistent.toCookieString())
         }
