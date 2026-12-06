@@ -1,9 +1,5 @@
 package io.legado.app.data
 
-// FORK-PATCH(B47): Track leftover native Room transaction imports after upstream adopted the shared transaction helper.
-import androidx.room3.immediateTransaction
-import androidx.room3.useWriterConnection
-
 import io.legado.app.data.dao.BookChapterDao
 import io.legado.app.data.dao.BookDao
 import io.legado.app.data.dao.BookGroupDao
