@@ -15,7 +15,7 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.room)
     alias(libs.plugins.ksp)
-    id("legado-fork-data-uri-tests") // FORK-PATCH(B14): Stage the upstream URI test for :data:jvmTest.
+    id("legado-fork-data-uri-tests") // FORK-PATCH(B14): Stage the JVM URI test and configure C1 simulator tests.
 }
 
 room3 {

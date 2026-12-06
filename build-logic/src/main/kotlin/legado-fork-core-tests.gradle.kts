@@ -2,6 +2,8 @@ import org.jetbrains.kotlin.gradle.dsl.KotlinMultiplatformExtension
 import org.jetbrains.kotlin.gradle.plugin.mpp.KotlinNativeTarget
 import org.jetbrains.kotlin.gradle.plugin.mpp.TestExecutable
 
+pluginManager.apply("legado-fork-c1-native-tests")
+
 val catalog = extensions.getByType<VersionCatalogsExtension>().named("libs")
 val kotlinTest = catalog.findLibrary("jetbrains-kotlin-test").get()
 
