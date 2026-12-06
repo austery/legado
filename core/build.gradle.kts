@@ -10,6 +10,7 @@ import org.jetbrains.kotlin.gradle.plugin.mpp.KotlinNativeTarget
 plugins {
     id("legado.kmp.library")
     alias(libs.plugins.kotlin.serialization)
+    id("legado-fork-core-tests") // FORK-PATCH(B12): Configure common and simulator tests.
 }
 
 val isMacHost = System.getProperty("os.name").startsWith("Mac", ignoreCase = true)
@@ -154,4 +155,3 @@ kotlin {
         }
     }
 }
-apply(from = rootProject.file("gradle/fork/core-tests.gradle.kts")) // FORK-PATCH(B12): Wire engine tests and keep Coil's Ktor backend out of iosMain.

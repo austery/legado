@@ -9,7 +9,9 @@ val stageUpstreamUriTests = tasks.register<Sync>("stageUpstreamUriTests") {
 }
 
 extensions.configure<KotlinMultiplatformExtension> {
-    sourceSets.named("jvmTest") {
-        kotlin.srcDir(stageUpstreamUriTests)
+    sourceSets.configureEach {
+        if (name == "jvmTest") {
+            kotlin.srcDir(stageUpstreamUriTests)
+        }
     }
 }

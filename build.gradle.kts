@@ -15,6 +15,7 @@ plugins {
     // 根 buildscript classpath, 抢先于 ohos 模式下的字节码补丁 jar (见
     // scripts/patch-cmp-plugin-for-agp9.sh), 使补丁失效并抛 NoSuchMethodError。
     alias(libs.plugins.compose.compiler) apply false
+    id("legado-fork-c1-native-tests") apply false // FORK-PATCH(B11): Resolve the included plugin for subprojects.
 }
 
 val isHarmonyMode = providers.gradleProperty("enableOhosTarget").getOrNull() == "true"
@@ -267,4 +268,4 @@ val syncIosVersion = tasks.register("syncIosVersion") {
         logger.lifecycle("iOS version synced: versionName=$versionName, versionCode=$versionCode")
     }
 }
-subprojects { apply(from = rootProject.file("gradle/fork/c1-native-tests.gradle.kts")) } // FORK-PATCH(B11): Configure C1 simulator tests.
+subprojects { apply(plugin = "legado-fork-c1-native-tests") } // FORK-PATCH(B11): Configure C1 simulator tests.

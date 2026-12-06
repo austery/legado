@@ -15,6 +15,7 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.room)
     alias(libs.plugins.ksp)
+    id("legado-fork-data-uri-tests") // FORK-PATCH(B14): Stage the upstream URI test for :data:jvmTest.
 }
 
 room3 {
@@ -588,7 +589,6 @@ kotlin {
         }
     }
 }
-apply(from = rootProject.file("gradle/fork/data-uri-tests.gradle.kts")) // FORK-PATCH(B14): Stage the upstream URI test for :data:jvmTest.
 dependencies {
     add("kspCommonMainMetadata", libs.room.compiler)
     add("kspAndroid", libs.room.compiler)

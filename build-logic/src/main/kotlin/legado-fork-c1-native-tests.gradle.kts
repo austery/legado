@@ -1,6 +1,6 @@
 import org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeSimulatorTest
 
-// CI owns this simulator; never let the test task select an existing user device.
+// Use the simulator assigned by CI.
 val c1NativeSimulator = providers.environmentVariable("C1_NATIVE_SIMULATOR")
 tasks.withType<KotlinNativeSimulatorTest>().configureEach {
     if (c1NativeSimulator.isPresent) {
