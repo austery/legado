@@ -108,6 +108,8 @@ are not the authority for job wiring.
 Record the exact candidate SHA, commands, toolchain/runtime, executed results and
 unrun lanes. Distinguish local results, PR-head CI, merged-head CI and device
 acceptance. Green results from an earlier head cannot certify the current one.
+Record a C1 failure that the change did not cause in the
+[flake ledger](agents/flake-ledger.md) before any rerun; rerun at most once.
 Check live repository rules when assessing merge eligibility; this document does
 not replace them or authorize a merge.
 
