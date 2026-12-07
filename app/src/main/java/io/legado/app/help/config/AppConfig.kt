@@ -224,7 +224,6 @@ object AppConfig : SharedPreferences.OnSharedPreferenceChangeListener {
 
     val syncBookProgress by boolPref(PreferKey.syncBookProgress, true)
     val syncBookProgressPlus by boolPref(PreferKey.syncBookProgressPlus, false)
-    val mediaButtonOnExit by boolPref("mediaButtonOnExit", true)
     val readAloudByMediaButton by boolPref(PreferKey.readAloudByMediaButton, false)
     val replaceEnableDefault by boolPref(PreferKey.replaceEnableDefault, true)
     val webDavUrl by stringPref(PreferKey.webDavUrl)
@@ -249,7 +248,7 @@ object AppConfig : SharedPreferences.OnSharedPreferenceChangeListener {
     val autoCheckNewBackup by boolPref(PreferKey.autoCheckNewBackup, true)
     val autoCheckUpdate by boolPref(PreferKey.autoCheckUpdate, true)
     val defaultHomePage by stringPref(PreferKey.defaultHomePage, "bookshelf")
-    val updateToVariant by stringPref(PreferKey.updateToVariant, "default_version")
+    val updateToVariant by stringPref(PreferKey.updateToVariant, "official_version")
     val streamReadAloudAudio by boolPref(PreferKey.streamReadAloudAudio, false)
     val doublePageHorizontal by stringPref(PreferKey.doublePageHorizontal)
     val progressBarBehavior by stringPref(PreferKey.progressBarBehavior, "page")
@@ -273,7 +272,6 @@ object AppConfig : SharedPreferences.OnSharedPreferenceChangeListener {
         return ua
     }
 
-    var bitmapCacheSize by intPref(PreferKey.bitmapCacheSize, 50)
     var showReadTitleBarAddition by boolPref(PreferKey.showReadTitleAddition, true)
 
     var sourceEditMaxLine: Int
@@ -315,9 +313,6 @@ object AppConfig : SharedPreferences.OnSharedPreferenceChangeListener {
 
     //漫画页脚配置
     var mangaFooterConfig by stringPref(PreferKey.mangaFooterConfig, "")
-
-    //漫画水平滚动
-    var enableMangaHorizontalScroll by boolPref(PreferKey.enableMangaHorizontalScroll, false)
 
     var mangaColorFilter by stringPref(PreferKey.mangaColorFilter, "")
 

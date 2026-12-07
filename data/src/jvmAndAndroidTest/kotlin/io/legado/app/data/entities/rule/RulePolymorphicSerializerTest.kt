@@ -24,8 +24,8 @@ class RulePolymorphicSerializerTest {
 
     @Test
     fun `SearchRule 字段数不变保障`() {
-        // 13 字段: checkKeyWord + 12 个 BookListRule override (含 nextPageUrl)
-        assertEquals(13, SearchRule::class.memberProperties.size,
+        // 14 字段: checkKeyWord + searchTags + 12 个 BookListRule override (含 nextPageUrl)
+        assertEquals(14, SearchRule::class.memberProperties.size,
             "SearchRule 字段数变了, 请检查 RulePolymorphicSerializer 是否需要更新")
     }
 
@@ -70,6 +70,7 @@ class RulePolymorphicSerializerTest {
     fun `SearchRule 全字段往返`() {
         val original = SearchRule(
             checkKeyWord = "kw",
+            searchTags = "tagJs",
             hasMoreRule = "hasMore",
             bookList = "bl",
             name = "n",

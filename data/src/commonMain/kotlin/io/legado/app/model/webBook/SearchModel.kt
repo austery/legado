@@ -12,7 +12,6 @@ import io.legado.app.help.config.AppConfigProviders
 import io.legado.app.help.coroutine.IoDispatcher
 import io.legado.app.help.source.SearchBookFilter
 import io.legado.app.model.analyzeRule.AnalyzeUrlCore
-import io.legado.app.ui.book.search.SearchScope
 import io.legado.app.utils.concurrent.newConcurrentMap
 import io.legado.app.utils.mapParallelSafe
 import kotlinx.atomicfu.locks.SynchronizedObject
@@ -53,7 +52,7 @@ data class SourceSearchGroup(
 /** 单源单页结果: 带发出请求时的结果世代, 供丢弃重搜前发出的过期响应。 */
 private data class SourcePageResult(
     val source: BookSource,
-    val searchId: Long,
+    val round: SearchRequest,
     val generation: Int,
     val requestPage: Int,
     val page: BookListPage,
@@ -65,11 +64,10 @@ private data class SourcePageResult(
 /** 单源一页的完整请求快照: 排队期间重搜/换轮/暂停即整份作废。 */
 private data class SourcePageRequest(
     val source: BookSource,
-    val searchId: Long,
+    val round: SearchRequest,
     val generation: Int,
     val page: Int,
     val nextPageUrl: String?,
-    val searchKey: String,
     val precision: Boolean,
     val selections: Map<String, ExploreOptionSelection>,
     /** 本次用的是主模板 (replaceAll); 与是否从第 1 页 fresh 是两条轴。 */
@@ -83,14 +81,14 @@ private sealed interface SourcePageOutcome {
     object Skipped : SourcePageOutcome
     data class Invalidated(
         val sourceUrl: String,
-        val searchId: Long,
+        val round: SearchRequest,
         val generation: Int,
         val job: Job? = null,
         val page: Int = 0,
     ) : SourcePageOutcome
     data class Failed(
         val sourceUrl: String,
-        val searchId: Long,
+        val round: SearchRequest,
         val generation: Int,
         val error: Throwable,
         val job: Job? = null,
@@ -113,7 +111,8 @@ class SearchModel(
     private val scope: CoroutineScope,
     private val callBack: CallBack,
     /** Native engine: resolve the source list without the shared SearchScope. */
-    private val sourceResolver: suspend () -> List<BookSource> = { callBack.getSearchScope().getBookSources() },
+    private val sourceResolver: suspend (SearchRequest) -> List<BookSource> =
+        { round -> round.scope.getBookSources(persist = false) },
     /** Native engine: wrap one page request (host request scope, response policy). */
     private val pageExecutor: suspend (BookSource, Int, suspend () -> BookListPage) -> BookListPage =
         { _, _, action -> action() },
@@ -125,7 +124,7 @@ class SearchModel(
 
     /**
      * Native engine: counts explicit closes so a search resolving its sources cannot resume
-     * after one. A newer search replacing an older one does not count; search ids order those.
+     * after one. A newer search replacing an older one does not count; round identity orders those.
      */
     private var closeCount = 0L
 
@@ -137,8 +136,8 @@ class SearchModel(
     private var searchPool: kotlinx.coroutines.CoroutineDispatcher? = null
 
     private val stateLock = SynchronizedObject()
-    private var mSearchId = 0L
-    private var searchKey: String = ""
+    /** 当前轮次令牌: 对象身份判断, 不存数字 id。close/换轮只换引用。 */
+    private var currentRound: SearchRequest? = null
     private var bookSources = emptyList<BookSource>()
     private var searchBooks = arrayListOf<SearchBook>()
 
@@ -206,23 +205,31 @@ class SearchModel(
      *
      * 源查询在锁外完成；初始化清表/轮次/关键词在同一锁内提交，旧轮不会在新轮之后清空。
      */
-    suspend fun search(searchId: Long, key: String) {
-        if (key.isEmpty()) {
-            val current = synchronized(stateLock) { searchId == mSearchId }
-            if (!current) return
-            startSearch(searchId)
+    suspend fun search(round: SearchRequest) {
+        if (!callBack.isCurrentRequest(round)) return
+        var startNow = false
+        synchronized(stateLock) {
+            if (currentRound === round) startNow = true
+        }
+        if (startNow) {
+            startSearch(round)
             return
         }
         val closesBefore = synchronized(stateLock) { closeCount }
-        val sources = sourceResolver().distinctBy { it.bookSourceUrl }
+        val sources = sourceResolver(round).distinctBy { it.bookSourceUrl }
+        if (!callBack.isCurrentRequest(round)) return
         var initialized = false
+        var alreadyCurrent = false
         var emptySources = false
+        var aborted = false
         synchronized(stateLock) {
-            if (retired || closeCount != closesBefore) return
-            if (searchId < mSearchId) return
-            if (searchId != mSearchId) {
+            if (retired || closeCount != closesBefore || !callBack.isCurrentRequest(round)) {
+                aborted = true
+            } else if (currentRound === round) {
+                alreadyCurrent = true
+            } else {
                 closeLocked()
-                searchKey = key
+                currentRound = round
                 searchBooks = arrayListOf()
                 searchGroupBooks.clear()
                 searchGroupGenerations.clear()
@@ -237,31 +244,36 @@ class SearchModel(
                 nextPageUrls.clear()
                 resultGenerations.clear()
                 hasMore = sources.isNotEmpty()
-                mSearchId = searchId
                 searchPool = initSearchPool()
                 initialized = true
             }
-            emptySources = bookSources.isEmpty()
+            if (!aborted) emptySources = bookSources.isEmpty()
+        }
+        if (aborted) return
+        if (!callBack.isCurrentRequest(round)) return
+        if (alreadyCurrent) {
+            startSearch(round)
+            return
         }
         if (initialized) {
             val snapshot = synchronized(stateLock) {
-                if (mSearchId == searchId) bookSources.toList() else null
+                if (currentRound === round) bookSources.toList() else null
             }
-            if (snapshot != null) callBack.onSearchSourcesResolved(snapshot)
+            if (snapshot != null) callBack.onSearchSourcesResolved(round, snapshot)
         }
-        if (emptySources && synchronized(stateLock) { mSearchId == searchId }) {
-            callBack.onSearchCancel(NoStackTraceException("启用书源为空"))
+        if (emptySources) {
+            callBack.onSearchHasMoreChanged(round, false)
+            callBack.onSearchCancel(round, NoStackTraceException("启用书源为空"))
             return
         }
-        startSearch(searchId)
+        startSearch(round)
     }
 
-    private fun startSearch(expectedId: Long) {
+    private fun startSearch(round: SearchRequest) {
         var job: Job? = null
         synchronized(stateLock) {
-            if (mSearchId != expectedId) return
+            if (currentRound !== round) return
             precision = AppConfigProviders.get().precisionSearch
-            val id = mSearchId
             val runId = ++searchRunId
             val sources = bookSources.toList()
             val pool = searchPool ?: return
@@ -271,18 +283,18 @@ class SearchModel(
                     flow {
                         sources.forEach { source ->
                             val request = synchronized(stateLock) {
-                                if (mSearchId != id || searchRunId != runId) null
-                                else requestLocked(source, id, nextPageUrls[source.bookSourceUrl])
+                                if (currentRound !== round || searchRunId != runId) null
+                                else requestLocked(source, round, nextPageUrls[source.bookSourceUrl])
                             }
                             if (request != null) emit(request)
                             workingState.first { it }
                         }
                     }.onStart {
                         val current = synchronized(stateLock) {
-                            mSearchId == id && searchRunId == runId
+                            currentRound === round && searchRunId == runId
                         }
                         if (!current) throw CancellationException()
-                        callBack.onSearchStart()
+                        callBack.onSearchStart(round)
                     }.mapParallelSafe(
                         min(threadCount, AppConst.MAX_THREAD),
                         sources.size,
@@ -291,15 +303,15 @@ class SearchModel(
                     }.onEach { outcome ->
                         applyOutcome(outcome)
                     }.onCompletion { cause ->
-                        if (cause == null) finishRound(id, runId)
+                        if (cause == null) finishRound(round, runId)
                     }.collect()
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Throwable) {
-                    val current = synchronized(stateLock) { mSearchId == id }
+                    val current = synchronized(stateLock) { currentRound === round }
                     if (current) {
                         AppLog.put("书源搜索出错: " + e.message, e)
-                        callBack.onSearchCancel(e)
+                        callBack.onSearchCancel(round, e)
                     }
                 }
             }
@@ -340,18 +352,19 @@ class SearchModel(
                 callBack.onSourcePageStarted(url, request.generation, request.page)
                 val page = withTimeout(timeLimit) {
                     pageExecutor(request.source, request.page) { WebBook.getBookListAwait(
-                        request.source, request.searchKey, request.page,
+                        request.source, request.round.key, request.page,
                         nextPageUrl = request.nextPageUrl,
                         allowFreshInvalidatedOptions = request.allowFreshInvalidated,
                         filter = { name, author ->
-                            !request.precision || name.contains(request.searchKey) ||
-                                author.contains(request.searchKey)
+                            !request.precision || name.contains(request.round.key) ||
+                                author.contains(request.round.key)
                         },
                         onUrlResolved = { analyzeUrl: AnalyzeUrlCore ->
                             val resolved = synchronized(stateLock) {
                                 if (!isCurrentLocked(request)) null
                                 else {
                                     val changed = callBack.onSearchOptionsResolved(
+                                        request.round,
                                         url,
                                         analyzeUrl.resolvedExploreOptions,
                                         replaceAll = request.replaceAllOptions,
@@ -368,6 +381,7 @@ class SearchModel(
                             }
                         },
                         optionSelections = request.selections,
+                        tags = request.round.tagValues,
                         pluginFilters = filters,
                     ) }
                 }
@@ -375,12 +389,12 @@ class SearchModel(
                     clearSourceTask(request, self)
                     SourcePageOutcome.Skipped
                 } else if (invalidated && !freshInvalidated) {
-                    SourcePageOutcome.Invalidated(url, request.searchId, request.generation, self, request.page)
+                    SourcePageOutcome.Invalidated(url, request.round, request.generation, self, request.page)
                 } else {
                     SourcePageOutcome.Loaded(
                         SourcePageResult(
                             request.source,
-                            request.searchId,
+                            request.round,
                             request.generation,
                             request.page,
                             page,
@@ -391,14 +405,14 @@ class SearchModel(
                 }
             } catch (e: ExploreOptionSelectionInvalidatedException) {
                 if (synchronized(stateLock) { isCurrentLocked(request) }) {
-                    SourcePageOutcome.Invalidated(url, request.searchId, request.generation, self, request.page)
+                    SourcePageOutcome.Invalidated(url, request.round, request.generation, self, request.page)
                 } else {
                     clearSourceTask(request, self)
                     SourcePageOutcome.Skipped
                 }
             } catch (e: TimeoutCancellationException) {
                 if (synchronized(stateLock) { isCurrentLocked(request) }) {
-                    SourcePageOutcome.Failed(url, request.searchId, request.generation, e, self, request.page)
+                    SourcePageOutcome.Failed(url, request.round, request.generation, e, self, request.page)
                 } else {
                     clearSourceTask(request, self)
                     SourcePageOutcome.Skipped
@@ -413,7 +427,7 @@ class SearchModel(
                 throw e
             } catch (e: Throwable) {
                 if (synchronized(stateLock) { isCurrentLocked(request) }) {
-                    SourcePageOutcome.Failed(url, request.searchId, request.generation, e, self, request.page)
+                    SourcePageOutcome.Failed(url, request.round, request.generation, e, self, request.page)
                 } else {
                     clearSourceTask(request, self)
                     SourcePageOutcome.Skipped
@@ -427,9 +441,9 @@ class SearchModel(
             when (outcome) {
                 is SourcePageOutcome.Loaded -> handlePageResult(outcome.result)
                 is SourcePageOutcome.Invalidated -> {
-                    handleInvalidated(outcome.sourceUrl, outcome.searchId, outcome.generation)
+                    handleInvalidated(outcome.sourceUrl, outcome.round, outcome.generation)
                     if (synchronized(stateLock) {
-                            isCurrentSourceLocked(outcome.sourceUrl, outcome.searchId, outcome.generation)
+                            isCurrentSourceLocked(outcome.sourceUrl, outcome.round, outcome.generation)
                         }
                     ) {
                         callBack.onSourcePageFinished(
@@ -443,7 +457,7 @@ class SearchModel(
                     synchronized(stateLock) {
                         if (!isCurrentSourceLocked(
                                 outcome.sourceUrl,
-                                outcome.searchId,
+                                outcome.round,
                                 outcome.generation,
                             )
                         ) {
@@ -452,8 +466,8 @@ class SearchModel(
                         failedSources.add(outcome.sourceUrl)
                         recomputeHasMoreLocked()
                         AppLog.put("书源搜索出错: " + outcome.error.message, outcome.error)
-                        callBack.onSearchSourceError(outcome.sourceUrl, outcome.error)
-                        callBack.onSearchHasMoreChanged(hasMore)
+                        callBack.onSearchSourceError(outcome.round, outcome.sourceUrl, outcome.error)
+                        callBack.onSearchHasMoreChanged(outcome.round, hasMore)
                         callBack.onSourcePageFinished(
                             outcome.sourceUrl, outcome.generation, outcome.page,
                             SourcePageReport.Failure(outcome.error),
@@ -497,19 +511,19 @@ class SearchModel(
         }
     }
 
-    private suspend fun handleInvalidated(sourceUrl: String, searchId: Long, generation: Int) {
+    private suspend fun handleInvalidated(sourceUrl: String, round: SearchRequest, generation: Int) {
         synchronized(stateLock) {
-            if (!isCurrentSourceLocked(sourceUrl, searchId, generation)) return
+            if (!isCurrentSourceLocked(sourceUrl, round, generation)) return
             searchGroupBooks.remove(sourceUrl)
             searchGroupGenerations.remove(sourceUrl)
             exhaustedSources.add(sourceUrl)
             failedSources.remove(sourceUrl)
             rebuildAggregate(precision)
             recomputeHasMoreLocked()
-            callBack.onSearchSuccess(searchBooks)
-            callBack.onSearchGroupsChanged(groupSnapshot())
-            callBack.onSearchHasMoreChanged(hasMore)
-            callBack.onSearchOptionsInvalidated(sourceUrl)
+            callBack.onSearchSuccess(round, searchBooks)
+            callBack.onSearchGroupsChanged(round, groupSnapshot())
+            callBack.onSearchHasMoreChanged(round, hasMore)
+            callBack.onSearchOptionsInvalidated(round, sourceUrl)
         }
     }
 
@@ -527,18 +541,21 @@ class SearchModel(
     private suspend fun handlePageResult(result: SourcePageResult) {
         val source = result.source
         val sourceUrl = source.bookSourceUrl
-        if (!synchronized(stateLock) { isCurrentSourceLocked(sourceUrl, result.searchId, result.generation) }) {
+        if (!synchronized(stateLock) {
+                isCurrentSourceLocked(sourceUrl, result.round, result.generation)
+            }
+        ) {
             return
         }
         val (items, filteredCount) = SearchBookFilter.apply(result.page.books)
         if (filteredCount > 0) {
-            callBack.onFiltered(filteredCount)
+            callBack.onFiltered(result.round, filteredCount)
         }
         for (book in items) {
             book.releaseHtmlData()
         }
         synchronized(stateLock) {
-            if (!isCurrentSourceLocked(sourceUrl, result.searchId, result.generation)) {
+            if (!isCurrentSourceLocked(sourceUrl, result.round, result.generation)) {
                 null
             } else {
                 failedSources.remove(sourceUrl)
@@ -559,15 +576,15 @@ class SearchModel(
                 rebuildAggregate(precision)
                 recomputeHasMoreLocked()
                 currentCoroutineContext().ensureActive()
-                callBack.onSearchSuccess(searchBooks)
-                callBack.onSearchGroupsChanged(groupSnapshot())
-                callBack.onSearchHasMoreChanged(hasMore)
+                callBack.onSearchSuccess(result.round, searchBooks)
+                callBack.onSearchGroupsChanged(result.round, groupSnapshot())
+                callBack.onSearchHasMoreChanged(result.round, hasMore)
                 callBack.onSourcePageFinished(
                     sourceUrl, result.generation, result.requestPage,
                     SourcePageReport.Success(result.page.hasNextPage, items.isEmpty()),
                 )
                 if (result.freshInvalidated) {
-                    callBack.onSearchOptionsRefreshed(sourceUrl)
+                    callBack.onSearchOptionsRefreshed(result.round, sourceUrl)
                 }
             }
         }
@@ -588,7 +605,8 @@ class SearchModel(
     fun restartSource(sourceUrl: String) {
         var job: Job? = null
         synchronized(stateLock) {
-            if (retired || searchKey.isEmpty()) return
+            if (retired) return
+            val round = currentRound ?: return
             val source = bookSources.firstOrNull { it.bookSourceUrl == sourceUrl } ?: return
             val generation = invalidateSourceLocked(sourceUrl)
             pausedSources.remove(sourceUrl)
@@ -601,16 +619,15 @@ class SearchModel(
             searchGroupGenerations.remove(sourceUrl)
             rebuildAggregate(precision)
             recomputeHasMoreLocked()
-            callBack.onSearchSuccess(searchBooks)
-            callBack.onSearchGroupsChanged(groupSnapshot())
-            callBack.onSearchHasMoreChanged(hasMore)
+            callBack.onSearchSuccess(round, searchBooks)
+            callBack.onSearchGroupsChanged(round, groupSnapshot())
+            callBack.onSearchHasMoreChanged(round, hasMore)
             val fresh = SourcePageRequest(
                 source = source,
-                searchId = mSearchId,
+                round = round,
                 generation = generation,
                 page = 1,
                 nextPageUrl = null,
-                searchKey = searchKey,
                 precision = precision,
                 selections = sourceSelectedOptions(sourceUrl),
                 replaceAllOptions = true,
@@ -631,23 +648,23 @@ class SearchModel(
     fun retrySource(sourceUrl: String) {
         var job: Job? = null
         synchronized(stateLock) {
-            if (retired || searchKey.isEmpty()) return
+            if (retired) return
+            val round = currentRound ?: return
             val source = bookSources.firstOrNull { it.bookSourceUrl == sourceUrl } ?: return
             val generation = invalidateSourceLocked(sourceUrl)
             pausedSources.remove(sourceUrl)
             exhaustedSources.remove(sourceUrl)
             failedSources.remove(sourceUrl)
             recomputeHasMoreLocked()
-            callBack.onSearchHasMoreChanged(hasMore)
+            callBack.onSearchHasMoreChanged(round, hasMore)
             val nextUrl = nextPageUrls[sourceUrl]
             val page = nextPages[sourceUrl] ?: 1
             val request = SourcePageRequest(
                 source = source,
-                searchId = mSearchId,
+                round = round,
                 generation = generation,
                 page = page,
                 nextPageUrl = nextUrl,
-                searchKey = searchKey,
                 precision = precision,
                 selections = sourceSelectedOptions(sourceUrl),
                 replaceAllOptions = nextUrl == null,
@@ -666,9 +683,9 @@ class SearchModel(
 
     /** Native engine: continue every source that has another page; failed sources need [retrySource]. */
     suspend fun loadMore() {
-        val (running, id) = synchronized(stateLock) { searchJob to mSearchId }
+        val (running, round) = synchronized(stateLock) { searchJob to currentRound }
         running?.join()
-        startSearch(id)
+        round?.let(::startSearch)
     }
 
     /** Native engine: permanently retire the model and await all main and source-command work. */
@@ -700,37 +717,37 @@ class SearchModel(
             synchronized(stateLock) {
                 if (sourceCommandJobs[url] === self) sourceCommandJobs.remove(url)
             }
-            finishIfIdle(request.searchId)
+            finishIfIdle(request.round)
         }
     }
 
-    private fun finishIfIdle(searchId: Long) {
+    private fun finishIfIdle(round: SearchRequest) {
         synchronized(stateLock) {
-            if (searchId == 0L || searchId != mSearchId) return
+            if (currentRound !== round) return
             if (searchJob?.isActive == true || sourceCommandJobs.isNotEmpty()) return
             if (searchBooks.isEmpty()) {
-                callBack.onSearchFinish(true, hasMore)
+                callBack.onSearchFinish(round, true, hasMore)
             } else {
-                callBack.onSearchFinish(false, hasMore)
+                callBack.onSearchFinish(round, false, hasMore)
             }
         }
     }
 
-    private fun finishRound(searchId: Long, runId: Long) {
+    private fun finishRound(round: SearchRequest, runId: Long) {
         synchronized(stateLock) {
-            if (searchId != mSearchId || runId != searchRunId) return
+            if (currentRound !== round || runId != searchRunId) return
             if (sourceCommandJobs.isNotEmpty()) return
-            callBack.onSearchFinish(searchBooks.isEmpty(), hasMore)
+            callBack.onSearchFinish(round, searchBooks.isEmpty(), hasMore)
         }
     }
 
     private fun isCurrentLocked(request: SourcePageRequest): Boolean =
-        request.searchId == mSearchId &&
+        request.round === currentRound &&
             request.generation == generationOf(request.source.bookSourceUrl) &&
             request.source.bookSourceUrl !in pausedSources
 
-    private fun isCurrentSourceLocked(sourceUrl: String, searchId: Long, generation: Int): Boolean =
-        searchId == mSearchId && generation == generationOf(sourceUrl)
+    private fun isCurrentSourceLocked(sourceUrl: String, round: SearchRequest, generation: Int): Boolean =
+        round === currentRound && generation == generationOf(sourceUrl)
 
     /** 调用方持锁: 推进该源世代并取消在飞取数/命令。 */
     private fun invalidateSourceLocked(sourceUrl: String): Int {
@@ -749,14 +766,17 @@ class SearchModel(
     fun commitSourceSelection(sourceUrl: String, commit: () -> Boolean): Boolean =
         synchronized(stateLock) {
             val changed = commit()
-            if (changed && searchKey.isNotEmpty()) invalidateSourceLocked(sourceUrl)
+            if (changed && hasSearchInputLocked()) invalidateSourceLocked(sourceUrl)
             changed
         }
+
+    /** 本轮是否存在可搜输入 (当前轮次令牌非空)。调用方持锁。 */
+    private fun hasSearchInputLocked(): Boolean = currentRound != null
 
     /** 主链请求快照构造。调用方持锁。 */
     private fun requestLocked(
         source: BookSource,
-        searchId: Long,
+        round: SearchRequest,
         nextPageUrl: String?,
     ): SourcePageRequest? {
         val url = source.bookSourceUrl
@@ -766,11 +786,10 @@ class SearchModel(
         val page = nextPages[url] ?: 1
         return SourcePageRequest(
             source = source,
-            searchId = searchId,
+            round = round,
             generation = generationOf(url),
             page = page,
             nextPageUrl = nextPageUrl,
-            searchKey = searchKey,
             precision = precision,
             selections = sourceSelectedOptions(url),
             replaceAllOptions = nextPageUrl == null,
@@ -808,11 +827,15 @@ class SearchModel(
                 existing.addOrigin(book.origin)
             }
         }
+        val key = currentRound?.key.orEmpty()
         for (books in searchGroupBooks.values) {
             for (book in books) {
-                if ((book.name == searchKey) || (book.author == searchKey)) {
+                if (key.isEmpty()) {
+                    // 仅标签搜索无关键词: 不分解/精准分级, 直接入主列表
                     addOrMerge(equalData, equalIndex, book)
-                } else if (book.name.contains(searchKey) || book.author.contains(searchKey)) {
+                } else if ((book.name == key) || (book.author == key)) {
+                    addOrMerge(equalData, equalIndex, book)
+                } else if (book.name.contains(key) || book.author.contains(key)) {
                     addOrMerge(containsData, containsIndex, book)
                 } else if (!precision) {
                     addOrMerge(otherData, otherIndex, book)
@@ -864,14 +887,15 @@ class SearchModel(
     }
 
     fun cancelSearch() {
+        val round = synchronized(stateLock) { currentRound }
         close()
-        callBack.onSearchCancel()
+        callBack.onSearchCancel(round, null)
     }
 
     /** 编辑筛选器期间暂停该源分页, 立即作废在飞页并记住待补发页。 */
     fun pauseSource(sourceUrl: String) {
         synchronized(stateLock) {
-            if (searchKey.isEmpty()) return
+            val round = currentRound ?: return
             val hadActiveTask = sourceJobs.containsKey(sourceUrl) ||
                 sourceCommandJobs.containsKey(sourceUrl)
             val atEnd = sourceUrl in exhaustedSources
@@ -883,11 +907,10 @@ class SearchModel(
                 val page = nextPages[sourceUrl] ?: 1
                 pausedRequests[sourceUrl] = SourcePageRequest(
                     source = source,
-                    searchId = mSearchId,
+                    round = round,
                     generation = generation,
                     page = page,
                     nextPageUrl = nextUrl,
-                    searchKey = searchKey,
                     precision = precision,
                     selections = sourceSelectedOptions(sourceUrl),
                     replaceAllOptions = nextUrl == null,
@@ -897,7 +920,7 @@ class SearchModel(
                 pausedRequests.remove(sourceUrl)
             }
             recomputeHasMoreLocked()
-            callBack.onSearchHasMoreChanged(hasMore)
+            callBack.onSearchHasMoreChanged(round, hasMore)
         }
     }
 
@@ -905,9 +928,10 @@ class SearchModel(
     fun resumeSource(sourceUrl: String) {
         var job: Job? = null
         synchronized(stateLock) {
+            val round = currentRound ?: return
             pausedSources.remove(sourceUrl)
             recomputeHasMoreLocked()
-            callBack.onSearchHasMoreChanged(hasMore)
+            callBack.onSearchHasMoreChanged(round, hasMore)
             val request = pausedRequests.remove(sourceUrl) ?: return
             if (request.source.bookSourceUrl in exhaustedSources) return
             if (!isCurrentLocked(request)) return
@@ -940,11 +964,12 @@ class SearchModel(
         pausedRequests.clear()
         pausedSources.clear()
         searchPool = null
-        mSearchId = 0L
+        currentRound = null
     }
 
     interface CallBack {
-        fun getSearchScope(): SearchScope
+        /** 该请求是否仍是界面当前轮次; 跨轮判断只看对象身份。 */
+        fun isCurrentRequest(request: SearchRequest): Boolean
 
         /** Native engine: one source page is about to be requested. */
         fun onSourcePageStarted(sourceId: String, generation: Int, page: Int) {}
@@ -952,34 +977,35 @@ class SearchModel(
         /** Native engine: the accepted outcome of one source page. */
         fun onSourcePageFinished(sourceId: String, generation: Int, page: Int, outcome: SourcePageReport) {}
 
-        fun onSearchStart()
-        fun onSearchSuccess(searchBooks: List<SearchBook>)
+        fun onSearchStart(request: SearchRequest)
+        fun onSearchSuccess(request: SearchRequest, searchBooks: List<SearchBook>)
 
         /** 按源分组结果更新 (每源每页完成后全量发射) */
-        fun onSearchGroupsChanged(groups: List<SourceSearchGroup>) {}
-        fun onSearchFinish(isEmpty: Boolean, hasMore: Boolean)
-        fun onSearchCancel(exception: Throwable? = null)
+        fun onSearchGroupsChanged(request: SearchRequest, groups: List<SourceSearchGroup>) {}
+        fun onSearchFinish(request: SearchRequest, isEmpty: Boolean, hasMore: Boolean)
+        fun onSearchCancel(request: SearchRequest?, exception: Throwable? = null)
 
         /** 单源请求失败: 只影响该源, 不取消其它源。 */
-        fun onSearchSourceError(sourceUrl: String, error: Throwable) {}
+        fun onSearchSourceError(request: SearchRequest, sourceUrl: String, error: Throwable) {}
 
         /** 整体是否还能继续翻页 (由每源 exhausted/paused 状态派生)。 */
-        fun onSearchHasMoreChanged(hasMore: Boolean) {}
+        fun onSearchHasMoreChanged(request: SearchRequest, hasMore: Boolean) {}
 
         /** 某源搜索 URL 声明的可选项解析完成 (每源每页都会回调, 同结构重复回调由实现方去重)。
          * @return 已有选择是否被本次翻页声明废弃 (true 时该源停止继续翻页并清空已加载结果)
          */
         fun onSearchOptionsResolved(
+            request: SearchRequest,
             sourceUrl: String,
             options: List<ExploreOption>,
             replaceAll: Boolean = true,
         ): Boolean = false
 
         /** 翻页声明使已选值失效: 调用方提示用户重新选择或刷新。 */
-        fun onSearchOptionsInvalidated(sourceUrl: String) {}
+        fun onSearchOptionsInvalidated(request: SearchRequest, sourceUrl: String) {}
 
         /** fresh 第 1 页按本次有效默认继续: 提示用户选择已刷新。 */
-        fun onSearchOptionsRefreshed(sourceUrl: String) {}
+        fun onSearchOptionsRefreshed(request: SearchRequest, sourceUrl: String) {}
 
         /** 取某源已声明选项的当前原始选择 (默认空: 不支持选项注入的实现方) */
         fun getSearchOptions(sourceUrl: String): Map<String, ExploreOptionSelection> = emptyMap()
@@ -991,9 +1017,9 @@ class SearchModel(
         suspend fun getPluginFilters(source: BookSource): PluginFilterSession? =
             pluginFilterSessionOf(source)
 
-        /** 本轮搜索源列表就绪 (在 [search] 里与 [bookSources] 同时赋值)。 */
-        fun onSearchSourcesResolved(sources: List<BookSource>) {}
+        /** 本轮搜索源列表就绪 (在新轮初始化时发布)。 */
+        fun onSearchSourcesResolved(request: SearchRequest, sources: List<BookSource>) {}
 
-        fun onFiltered(count: Int) {}
+        fun onFiltered(request: SearchRequest, count: Int) {}
     }
 }
