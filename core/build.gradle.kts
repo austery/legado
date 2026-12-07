@@ -5,12 +5,12 @@
 // UI 源集文件 (sharedUiMain/skikoUiMain/nonOhosUiMain/iosAndOhosUiMain 的 help 实现)
 // 与 ui 包留 :shared, 由 :ui 批次吸收。
 import org.jetbrains.kotlin.gradle.plugin.KotlinDependencyHandler
-import org.jetbrains.kotlin.gradle.plugin.mpp.TestExecutable
 import org.jetbrains.kotlin.gradle.plugin.mpp.KotlinNativeTarget
 
 plugins {
     id("legado.kmp.library")
     alias(libs.plugins.kotlin.serialization)
+    id("legado-fork-core-tests") // FORK-PATCH(B12): Configure common and simulator tests.
 }
 
 val isMacHost = System.getProperty("os.name").startsWith("Mac", ignoreCase = true)
@@ -52,14 +52,7 @@ kotlin {
             }
         }
         iosArm64(configureSignalPosix)
-        // FORK-PATCH(B12): Link simulator tests to QuickJS and SQLite, with a Skiko-free iOS engine dependency graph.
-        iosSimulatorArm64 {
-            configureSignalPosix()
-            binaries.withType<TestExecutable>().configureEach {
-                val nativeLibDir = rootProject.file("data/build/iosNativeLibs/ios_simulator_arm64")
-                linkerOpts("-L${nativeLibDir.absolutePath}", "-lquickjs", "-lsqlite3")
-            }
-        }
+        iosSimulatorArm64(configureSignalPosix)
     }
 
     if (enableOhosTarget) {
@@ -146,7 +139,6 @@ kotlin {
         }
 
         // 测试 (从 :shared 迁移)
-        commonTest.dependencies { implementation(libs.jetbrains.kotlin.test) }
         val jvmAndAndroidTest = create("jvmAndAndroidTest") {
             dependsOn(commonTest.get())
             dependencies {
