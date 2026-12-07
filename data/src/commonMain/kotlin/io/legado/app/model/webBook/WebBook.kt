@@ -98,10 +98,14 @@ object WebBook {
         onUrlResolved: ((AnalyzeUrlCore) -> Unit)? = null,
         selectedOptions: Map<String, String>? = null,
         optionSelections: Map<String, ExploreOptionSelection>? = null,
+        /** 搜索已选标签值; 仅搜索路径注入, 未传时按空数组注入。 */
+        tags: List<String?>? = null,
         pluginFilters: PluginFilterSession? = null,
         nextPageUrl: String? = null,
         /** 主模板第 1 页: 声明变化时按本次解析出的有效默认继续请求，而不是把整轮停住。 */
         allowFreshInvalidatedOptions: Boolean = false,
+        /** 登录检查后的响应，与列表规则使用同一份地址和正文。 */
+        onResponse: ((StrResponse) -> Unit)? = null,
     ): BookListPage {
         // 插件虚拟源无规则可解析, 命中即转交委派 (搜索走 isSearch=true, 发现走 isSearch=false;
         // 发现路径的 key 即 exploreUrl 分类的 url 段, 交委派自行分派取数面;
@@ -122,6 +126,7 @@ object WebBook {
         val variables = buildMap<AppConst.JsVarName, Any> {
             if (isSearch) put(AppConst.JsVarName.KEY, key)
             if (page != null) put(AppConst.JsVarName.PAGE, page)
+            if (isSearch) put(AppConst.JsVarName.TAGS, tags ?: emptyList<String?>())
         }
         val analyzeUrl = AnalyzeUrlFactories.create(
             rawUrl = url,
@@ -138,6 +143,7 @@ object WebBook {
             throw ExploreOptionSelectionInvalidatedException()
         }
         val res = checkLogin(analyzeUrl, bookSource)
+        onResponse?.invoke(res)
         return BookList.analyzeBookList(
             bookSource = bookSource,
             ruleData = ruleData,

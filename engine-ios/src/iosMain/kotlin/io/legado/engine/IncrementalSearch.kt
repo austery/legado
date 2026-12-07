@@ -4,6 +4,7 @@ import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookSource
 import io.legado.app.data.entities.SearchBook
 import io.legado.app.model.webBook.SearchModel
+import io.legado.app.model.webBook.SearchRequest
 import io.legado.app.model.webBook.SourcePageReport
 import io.legado.app.model.webBook.SourceSearchGroup
 import io.legado.app.model.webBook.WebBookResponsePolicy
@@ -65,18 +66,22 @@ internal class NativeSearchSession(
     private var startupJob: Job? = null
     private var revision = 0L
     private var phase = SearchPhase.SEARCHING
+    /** The session's only search round; SearchModel compares rounds by identity. */
+    private val round = SearchRequest(query, tagValues = emptyList(), scope = SearchScope(""))
     private val callback = object : SearchModel.CallBack {
-        override fun getSearchScope() = SearchScope("")
-        override fun onSearchStart() = Unit
-        override fun onSearchSuccess(searchBooks: List<SearchBook>) = Unit
-        override fun onSearchSourcesResolved(sources: List<BookSource>) { enqueue(SearchEvent.Sources(sources)) }
+        override fun isCurrentRequest(request: SearchRequest) = request === round
+        override fun onSearchStart(request: SearchRequest) = Unit
+        override fun onSearchSuccess(request: SearchRequest, searchBooks: List<SearchBook>) = Unit
+        override fun onSearchSourcesResolved(request: SearchRequest, sources: List<BookSource>) {
+            enqueue(SearchEvent.Sources(sources))
+        }
         override fun onSourcePageStarted(sourceId: String, generation: Int, page: Int) {
             enqueue(SearchEvent.Started(sourceId, generation, page))
         }
         override fun onSourcePageFinished(sourceId: String, generation: Int, page: Int, outcome: SourcePageReport) {
             enqueue(SearchEvent.Finished(sourceId, generation, page, outcome))
         }
-        override fun onSearchGroupsChanged(groups: List<SourceSearchGroup>) {
+        override fun onSearchGroupsChanged(request: SearchRequest, groups: List<SourceSearchGroup>) {
             // Freeze values synchronously while SearchModel owns its result lock.
             enqueue(SearchEvent.Groups(groups.map { group -> CandidateGroup(group.source.bookSourceUrl, group.generation,
                 group.books.map { book -> OwnedCandidate(
@@ -85,10 +90,10 @@ internal class NativeSearchSession(
                     group.source.bookSourceName)
                 }) }))
         }
-        override fun onSearchFinish(isEmpty: Boolean, hasMore: Boolean) { enqueue(SearchEvent.RoundFinished) }
-        override fun onSearchCancel(exception: Throwable?) { enqueue(SearchEvent.Aborted(exception)) }
+        override fun onSearchFinish(request: SearchRequest, isEmpty: Boolean, hasMore: Boolean) { enqueue(SearchEvent.RoundFinished) }
+        override fun onSearchCancel(request: SearchRequest?, exception: Throwable?) { enqueue(SearchEvent.Aborted(exception)) }
     }
-    private val model = SearchModel(scope, callback, resolveSources, { source, _, action ->
+    private val model = SearchModel(scope, callback, { resolveSources() }, { source, _, action ->
         EngineHost.withSourceRequest(source.bookSourceUrl) {
             withContext(WebBookResponsePolicy { response ->
                 if (!response.isSuccessful()) throw SearchHttpFailure(response.code())
@@ -139,7 +144,7 @@ internal class NativeSearchSession(
             }
         }
         startupJob = scope.launch {
-            try { model.search(1L, query) }
+            try { model.search(round) }
             catch (error: CancellationException) { throw error }
             catch (error: Throwable) { enqueue(SearchEvent.Aborted(error)) }
         }

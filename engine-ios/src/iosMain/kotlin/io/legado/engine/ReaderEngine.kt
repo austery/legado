@@ -160,7 +160,7 @@ class ReaderEngine {
         if (candidate.name.trim().isEmpty() || candidate.name.trim() != original.name.trim() ||
             !matchesSwitchAuthor(original.author, candidate.author) ||
             bookId == oldBookId) throw InvalidInput("Select another listing with the same known title and author")
-        // At upstream 8c3e9417d, parsing can save a chapter title even with needSave=false (#111).
+        // At upstream 9805d3d37 (unchanged since 8c3e9417d), parsing can save a chapter title even with needSave=false (#111).
         if (shelfOperation { database.bookDao.getBook(candidate.bookUrl) } != null) {
             throw NativeShelfException(NativeShelfFailure.IDENTITY_CONFLICT, "Replacement identity conflicts with the shelf")
         }

@@ -10,6 +10,7 @@ import io.legado.app.help.config.PreferenceProvider
 import io.legado.app.model.webBook.SourcePageReport
 import io.legado.app.model.webBook.SourceSearchGroup
 import io.legado.app.model.webBook.SearchModel
+import io.legado.app.model.webBook.SearchRequest
 import io.legado.app.ui.book.search.SearchScope
 import kotlinx.atomicfu.atomic
 import kotlinx.coroutines.CompletableDeferred
@@ -42,7 +43,7 @@ class SearchModelSessionTest {
         val source = BookSource(bookSourceUrl = "https://paging.invalid", bookSourceName = "Paging")
         val callback = RecordingCallback()
         val requestedPages = arrayListOf<Int>()
-        val model = SearchModel(owner, callback, sourceResolver = { listOf(source) },
+        val model = SearchModel(owner, callback, sourceResolver = { _ -> listOf(source) },
             pageExecutor = { _, page, _ ->
                 requestedPages.add(page)
                 if (requestedPages.size == 1) error("Controlled first-page failure")
@@ -50,7 +51,7 @@ class SearchModelSessionTest {
                     name = "Fixture title", author = "Fixture author")), false)
             })
         try {
-            model.search(1L, "Fixture")
+            model.search(callback.request(1L))
             // Upstream b3f36f905: a source failure finishes the round; only an explicit retry re-requests it.
             assertEquals("finished:false", withTimeout(5000) { callback.rounds.receive() })
             model.retrySource(source.bookSourceUrl)
@@ -72,15 +73,15 @@ class SearchModelSessionTest {
         val owner = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val source = BookSource(bookSourceUrl = "https://last-page.invalid", bookSourceName = "Last page")
         val callback = RecordingCallback()
-        val model = SearchModel(owner, callback, sourceResolver = { listOf(source) },
+        val model = SearchModel(owner, callback, sourceResolver = { _ -> listOf(source) },
             pageExecutor = { _, page, _ ->
                 BookListPage(arrayListOf(SearchBook(bookUrl = "${source.bookSourceUrl}/$page", origin = source.bookSourceUrl,
                     name = "Fixture page $page", author = "Fixture author")), page == 1)
             })
         try {
-            model.search(1L, "Fixture")
+            model.search(callback.request(1L))
             assertEquals("finished:true", withTimeout(5000) { callback.rounds.receive() })
-            model.search(1L, "Fixture")
+            model.search(callback.request(1L))
             assertEquals("finished:false", withTimeout(5000) { callback.rounds.receive() })
         } finally {
             withContext(NonCancellable) {
@@ -110,7 +111,7 @@ class SearchModelSessionTest {
             } finally { active.decrementAndGet() }
         }) { model, callback ->
             try {
-                model.search(1L, "Fixture")
+                model.search(callback.request(1L))
                 assertEquals(setOf("fast", "slow"), setOf(entered.receive(), entered.receive()))
                 assertEquals(2, active.value)
                 assertTrue(entered.tryReceive().isFailure, "Third source must wait for a concurrency slot")
@@ -135,7 +136,7 @@ class SearchModelSessionTest {
                 else -> error("Controlled source failure")
             }
         }) { model, callback ->
-            model.search(1L, "Fixture")
+            model.search(callback.request(1L))
             val events = List(3) { callback.pages.receive() }.associateBy { it.sourceId }
             assertEquals(SourcePageReport.Success(false, false), events.getValue(found.bookSourceUrl).outcome)
             assertEquals(SourcePageReport.Success(false, true), events.getValue(empty.bookSourceUrl).outcome)
@@ -154,7 +155,7 @@ class SearchModelSessionTest {
                 withTimeout(20) { awaitCancellation() }
             } else BookListPage(arrayListOf(), false)
         }) { model, callback ->
-            model.search(1L, "Fixture")
+            model.search(callback.request(1L))
             val events = List(2) { callback.pages.receive() }.associateBy { it.sourceId }
             val outcome = events.getValue(timed.bookSourceUrl).outcome as SourcePageReport.Failure
             assertTrue(outcome.error is TimeoutCancellationException)
@@ -171,9 +172,9 @@ class SearchModelSessionTest {
             if (number == 2 && secondPageAttempts++ == 0) error("Retry this page")
             page(current, "Page $number", more = number == 1)
         }) { model, callback ->
-            model.search(1L, "Fixture"); assertEquals("finished:true", callback.rounds.receive())
+            model.search(callback.request(1L)); assertEquals("finished:true", callback.rounds.receive())
             // Upstream b3f36f905: a source failure finishes the round instead of cancelling it.
-            model.search(1L, "Fixture"); assertEquals("finished:false", callback.rounds.receive())
+            model.search(callback.request(1L)); assertEquals("finished:false", callback.rounds.receive())
             model.retrySource(source.bookSourceUrl)
             assertEquals(SourcePageReport.Success(false, false), callback.pageUntil(source.bookSourceUrl, 1, 2).outcome)
             val snapshot = callback.titlesUntil(listOf("Page 1", "Page 2"))
@@ -191,7 +192,7 @@ class SearchModelSessionTest {
                 page(source, "Recovered title")
             } else BookListPage(arrayListOf(), false)
         }) { model, callback ->
-            model.search(1L, "Fixture"); assertEquals("finished:false", callback.rounds.receive())
+            model.search(callback.request(1L)); assertEquals("finished:false", callback.rounds.receive())
             model.loadMore(); assertEquals("finished:false", callback.rounds.receive())
             assertEquals(1, attempts.value)
             model.retrySource(failed.bookSourceUrl)
@@ -218,8 +219,8 @@ class SearchModelSessionTest {
             }
         }) { model, callback ->
             try {
-                model.search(1L, "Fixture"); assertEquals("finished:true", callback.rounds.receive())
-                model.search(1L, "Fixture"); oldPageEntered.await()
+                model.search(callback.request(1L)); assertEquals("finished:true", callback.rounds.receive())
+                model.search(callback.request(1L)); oldPageEntered.await()
                 model.restartSource(source.bookSourceUrl)
                 callback.titlesUntil(emptyList())
                 assertEquals(listOf(1, 2), requests, "Restart must wait for the same-source in-flight page")
@@ -258,7 +259,7 @@ class SearchModelSessionTest {
                 }
             }) { model, callback ->
                 try {
-                    model.search(1L, "Fixture")
+                    model.search(callback.request(1L))
                     if (restarting) {
                         assertEquals("finished:false", callback.rounds.receive())
                         model.restartSource(source.bookSourceUrl)
@@ -301,7 +302,7 @@ class SearchModelSessionTest {
             }
         }) { model, callback ->
             try {
-                model.search(1L, "Fixture")
+                model.search(callback.request(1L))
                 assertEquals("finished:false", callback.rounds.receive())
                 model.restartSource(source.bookSourceUrl)
                 entered.await()
@@ -356,7 +357,7 @@ class SearchModelSessionTest {
             } finally { active.decrementAndGet() }
         }) { model, callback ->
             try {
-                model.search(1L, "Fixture")
+                model.search(callback.request(1L))
                 assertEquals(setOf("first", "second"), setOf(entered.receive(), entered.receive()))
                 model.restartSource(restarted.bookSourceUrl)
                 callback.titlesUntil(emptyList())
@@ -382,31 +383,23 @@ class SearchModelSessionTest {
     }
 
     @Test
-    fun stoppedSearchCanRestartOneSourceWithUpdatedOptionsAndRetainPeers() = runBlocking {
+    fun stoppedSearchIgnoresSourceRestart() = runBlocking {
+        // Upstream 9805d3d37: cancelSearch clears the round token, so a stopped round has no
+        // source controls. The native engine never restarts after Stop; its Stop retires the model.
         val changed = source("changed"); val peer = source("peer")
-        val option = atomic(0)
         val requests = Channel<Pair<String, Int>>(Channel.UNLIMITED)
         fixture(listOf(changed, peer), fetch = { current, number ->
             requests.send(current.bookSourceUrl to number)
-            page(current, if (current == changed) "Option ${option.value}" else "Peer")
+            page(current, current.bookSourceName)
         }) { model, callback ->
-            model.search(1L, "Fixture")
+            model.search(callback.request(1L))
             assertEquals("finished:false", callback.rounds.receive())
             repeat(2) { requests.receive() }
             model.cancelSearch()
             assertEquals("failed", callback.rounds.receive())
-            option.value = 1
             model.restartSource(changed.bookSourceUrl)
-            assertEquals(changed.bookSourceUrl to 1, requests.receive())
-            callback.pageUntil(changed.bookSourceUrl, 1, 1)
-            val groups = callback.groups
-            var titles: Set<String>
-            do { titles = groups.receive().flatMap { it.books }.map { it.name }.toSet() }
-            while (titles != setOf("Option 1", "Peer"))
-            assertNull(withTimeoutOrNull(200) { callback.rounds.receive() },
-                "Stopped main search must not finish again")
-            model.closeAndJoin()
-            assertTrue(requests.tryReceive().isFailure, "Only the changed source is requested again")
+            assertNull(withTimeoutOrNull(200) { requests.receive() },
+                "A stopped round cannot request a source again")
         }
     }
 
@@ -418,7 +411,7 @@ class SearchModelSessionTest {
             requests.send(Unit)
             page(current, "Accepted")
         }) { model, callback ->
-            model.search(1L, "Fixture")
+            model.search(callback.request(1L))
             assertEquals("finished:false", callback.rounds.receive())
             requests.receive()
             model.cancelSearch()
@@ -439,7 +432,7 @@ class SearchModelSessionTest {
         val releaseResolver = CompletableDeferred<Unit>()
         val callback = RecordingCallback()
         val source = source("resolving")
-        val model = SearchModel(owner, callback, sourceResolver = {
+        val model = SearchModel(owner, callback, sourceResolver = { _ ->
             resolving.complete(Unit)
             releaseResolver.await()
             listOf(source)
@@ -447,7 +440,7 @@ class SearchModelSessionTest {
         try {
             withTimeout(10_000) {
                 coroutineScope {
-                    val launch = async { model.search(1L, "Fixture") }
+                    val launch = async { model.search(callback.request(1L)) }
                     resolving.await()
                     model.closeAndJoin()
                     releaseResolver.complete(Unit)
@@ -474,7 +467,7 @@ class SearchModelSessionTest {
         val callback = RecordingCallback()
         val older = source("older"); val newer = source("newer")
         val gates = Channel<CompletableDeferred<List<BookSource>>>(Channel.UNLIMITED)
-        val model = SearchModel(owner, callback, sourceResolver = {
+        val model = SearchModel(owner, callback, sourceResolver = { _ ->
             val gate = CompletableDeferred<List<BookSource>>()
             gates.send(gate)
             gate.await()
@@ -482,9 +475,9 @@ class SearchModelSessionTest {
         try {
             withTimeout(10_000) {
                 coroutineScope {
-                    val first = async { model.search(1L, "Fixture") }
+                    val first = async { model.search(callback.request(1L)) }
                     val firstGate = gates.receive()
-                    val second = async { model.search(2L, "Fixture") }
+                    val second = async { model.search(callback.request(2L)) }
                     val secondGate = gates.receive()
                     firstGate.complete(listOf(older)); first.await()
                     secondGate.complete(listOf(newer)); second.await()
@@ -516,7 +509,7 @@ class SearchModelSessionTest {
         AppConfigProviders.register(NativeAppConfigAccessor(FixturePreferences()))
         val owner = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val callback = RecordingCallback()
-        val model = SearchModel(owner, callback, sourceResolver = { sources },
+        val model = SearchModel(owner, callback, sourceResolver = { _ -> sources },
             pageExecutor = { source, number, _ -> fetch(source, number) })
         try {
             withTimeout(10_000) { check(model, callback) }
@@ -536,18 +529,27 @@ class SearchModelSessionTest {
         val rounds = Channel<String>(Channel.UNLIMITED)
         val groups = Channel<List<SourceSearchGroup>>(Channel.UNLIMITED)
         val pages = Channel<PageEvent>(Channel.UNLIMITED)
-        override fun getSearchScope() = SearchScope("")
-        override fun onSearchSourcesResolved(sources: List<BookSource>) { resolved.trySend(sources) }
-        override fun onSearchStart() {}
-        override fun onSearchSuccess(searchBooks: List<SearchBook>) {}
-        override fun onSearchGroupsChanged(groups: List<SourceSearchGroup>) {
+        private val requests = HashMap<Long, SearchRequest>()
+        private var latestId = 0L
+        private val current = atomic<SearchRequest?>(null)
+
+        /** One round per id; the newest id is the current round, like the UI's latest query. */
+        fun request(id: Long): SearchRequest = requests.getOrPut(id) {
+            SearchRequest("Fixture", tagValues = emptyList(), scope = SearchScope(""))
+        }.also { if (id >= latestId) { latestId = id; current.value = it } }
+
+        override fun isCurrentRequest(request: SearchRequest) = request === current.value
+        override fun onSearchSourcesResolved(request: SearchRequest, sources: List<BookSource>) { resolved.trySend(sources) }
+        override fun onSearchStart(request: SearchRequest) {}
+        override fun onSearchSuccess(request: SearchRequest, searchBooks: List<SearchBook>) {}
+        override fun onSearchGroupsChanged(request: SearchRequest, groups: List<SourceSearchGroup>) {
             this.groups.trySend(groups.map { it.copy(books = it.books.map { book -> book.copy() }) })
         }
         override fun onSourcePageFinished(sourceId: String, generation: Int, page: Int, outcome: SourcePageReport) {
             pages.trySend(PageEvent(sourceId, generation, page, outcome))
         }
-        override fun onSearchFinish(isEmpty: Boolean, hasMore: Boolean) { rounds.trySend("finished:$hasMore") }
-        override fun onSearchCancel(exception: Throwable?) { rounds.trySend("failed") }
+        override fun onSearchFinish(request: SearchRequest, isEmpty: Boolean, hasMore: Boolean) { rounds.trySend("finished:$hasMore") }
+        override fun onSearchCancel(request: SearchRequest?, exception: Throwable?) { rounds.trySend("failed") }
         suspend fun pageUntil(sourceId: String, generation: Int, page: Int): PageEvent {
             while (true) {
                 val event = pages.receive()

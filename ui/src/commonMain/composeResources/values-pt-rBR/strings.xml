@@ -151,6 +151,8 @@
     <string name="download_count">Baixado %1$d/%2$d</string>
     <string name="import_select_book">Importar livro(s) selecionado(s)</string>
     <string name="threads_num_title">Número de tarefas simultâneas</string>
+    <string name="default_concurrent_rate">Taxa de simultaneidade padrão</string>
+    <string name="default_concurrent_rate_s">Taxa de simultaneidade usada quando a fonte não define uma</string>
     <string name="change_icon">Alterar o ícone</string>
     <string name="remove_from_bookshelf">Excluir</string>
     <string name="start_read">Começar a leitura</string>
@@ -421,8 +423,6 @@
     <string name="btn_default_s">Padrão</string>
     <string name="main_menu">Menu principal</string>
     <string name="toc_updateing">Atualização de capítulos</string>
-    <string name="media_button_on_exit_title">Os botões de fones de ouvido estão sempre disponíveis</string>
-    <string name="media_button_on_exit_summary">Os botões de fones de ouvido estão disponíveis mesmo ao sair do App.</string>
     <string name="contributors">Colaboradores</string>
     <string name="license">Licença</string>
     <string name="other">Outros</string>
@@ -464,7 +464,7 @@
     <string name="error">Erro</string>
     <string name="language">Idioma</string>
     <string name="read_record">Histórico de leitura</string>
-    <string name="thread_count">Contagem de tópicos</string>
+    <string name="thread_count">Tópicos e taxa de simultaneidade</string>
     <string name="all_read_time">Tempo total da leitura</string>
     <string name="import_str">Importar</string>
     <string name="export_str">Exportar</string>
@@ -642,8 +642,6 @@
     <string name="upload_book_success">Upload Success</string>
     <string name="upload_to_remote">Upload</string>
     <string name="add_remote_book">RemoteBook</string>
-    <string name="bitmap_cache_size_summary">Current cache max size %s MB</string>
-    <string name="bitmap_cache_size">bitmap cache size</string>
     <string name="error_decode_bitmap">Fail to decode bitmap</string>
     <string name="error_image_url_empty">Image url is empty, check replacement rules</string>
     <string name="variable_comment">变量说明(variableComment)</string>
@@ -720,7 +718,6 @@
     <string name="agree">同意</string>
     <string name="refuse">拒绝</string>
     <string name="create_folder">创建文件夹</string>
-    <string name="allow_drop_down_refresh">允许下拉刷新</string>
     <string name="text_underline">文字下划线</string>
     <string name="select_new_source">选中新增源</string>
     <string name="select_update_source">选中更新源</string>
@@ -780,7 +777,6 @@
     <string name="default_version">当前</string>
     <string name="official_version">正式版</string>
     <string name="beta_release_version">测试版</string>
-    <string name="beta_releaseA_version">共存版</string>
     <string name="stream_read_aloud_audio">流式播放音频</string>
     <string name="stream_read_aloud_audio_summary">即边下边播，网络不好时播放会断断续续，仅TTS源有效</string>
     <string name="pause_read_aloud_while_phone_calls_title">来电期间暂停朗读</string>

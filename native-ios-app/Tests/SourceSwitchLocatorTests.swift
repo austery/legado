@@ -111,9 +111,11 @@ final class SourceSwitchLocatorTests: XCTestCase {
     }
 
     func testRareHanTitleRelocationMatchesTheBaseline() async throws {
+        // Upstream 749240862 breaks a tie between equal cleaned titles by chapter number,
+        // so the supplementary-plane case also lands on chapter 36 (index 2) from 9805d3d37 on.
         let cases: [(target: String, decoy: String, expectedIndex: Int32)] = [
             ("㐀", "㐁", 2),
-            ("𠀀", "𠀁", 0),
+            ("𠀀", "𠀁", 2),
         ]
         for (target, decoy, expectedIndex) in cases {
             let matchingTitle = "第36章 \(target)白眉针"
