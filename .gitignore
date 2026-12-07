@@ -34,6 +34,7 @@ package-lock.json
 !/docs/architecture/specs/
 /docs/architecture/decisions/*
 !/docs/architecture/decisions/ADR-001-native-experience-and-upstream-ownership.md
+!/docs/architecture/decisions/ADR-006-pause-native-ui-and-trial-upstream-ios.md
 /docs/architecture/specs/*
 !/docs/architecture/specs/SPEC-004-multi-source-search-and-candidates.md
 

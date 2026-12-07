@@ -37,6 +37,13 @@ record where you searched.
 Release dry-runs, when to integrate upstream, and merge and upgrade principles are in
 [ADR-005](docs/architecture/decisions/ADR-005-upstream-integration-cadence.md).
 
+## Native UI paused
+
+New feature work in `native-ios-app/` is paused. Problems go upstream as issues
+or small PRs that Lei approves before posting. Bug fixes that keep the native app
+usable are still allowed. See
+[ADR-006](docs/architecture/decisions/ADR-006-pause-native-ui-and-trial-upstream-ios.md).
+
 ## Upstream-first features
 
 Before designing a feature, UI change, storage change or engine export, trace
