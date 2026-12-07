@@ -206,6 +206,17 @@ def check_documents(root: Path, paths: Sequence[str], base: str) -> None:
                 check_link(root, root / path, target)
 
 
+MIRROR = 'refs/remotes/origin/master'
+
+
+def is_ancestor(root: Path, commit: str, descendant: str) -> bool:
+    try:
+        git(root, '--no-replace-objects', 'merge-base', '--is-ancestor', commit, descendant)
+    except subprocess.CalledProcessError:
+        return False
+    return True
+
+
 def check_whitespace(root: Path, paths: Sequence[str], base: str, head: str) -> None:
     diff = ('diff', '--check', base, head)
     pin = INTEGRATED_UPSTREAM
@@ -214,7 +225,11 @@ def check_whitespace(root: Path, paths: Sequence[str], base: str, head: str) -> 
                 or git(root, '--no-replace-objects', 'rev-parse', '--verify', pin + '^{commit}').strip()
                 != pin.encode()):
             raise ValueError('Invalid integrated upstream commit')
-        git(root, '--no-replace-objects', 'merge-base', '--is-ancestor', pin, base)
+        if not is_ancestor(root, pin, base):
+            # An integration PR brings the pin in itself. Trust it only when the upstream
+            # mirror, which a PR cannot move, already contains it.
+            if not (is_ancestor(root, pin, MIRROR) and is_ancestor(root, pin, head)):
+                raise ValueError('Integrated upstream commit is not verified')
         upstream, current = tree_entries(root, pin), tree_entries(root, head)
     except (ValueError, subprocess.CalledProcessError):
         git(root, *diff)

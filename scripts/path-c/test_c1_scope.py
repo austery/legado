@@ -265,7 +265,8 @@ class ScopeTest(unittest.TestCase):
         upstream = self.upstream_with_whitespace(path)
         self.git('restore', '--source', upstream, '--', path)
         head = self.commit()
-        self.git('update-ref', 'refs/remotes/origin/master', head)
+        # The mirror holds the real upstream, so a pin that only the PR contains stays unverified.
+        self.git('update-ref', 'refs/remotes/origin/master', upstream)
         self.git('tag', '--no-sign', '-a', 'fake-upstream', upstream, '-m', 'fixture')
         for pin in ('', 'f' * 40, self.git('rev-parse', f'{head}:{path}'),
                     self.git('rev-parse', 'fake-upstream'), 'refs/remotes/origin/master', head):
@@ -274,6 +275,47 @@ class ScopeTest(unittest.TestCase):
                     plan(self.root, self.event(head), 'pull_request')
                 self.assertEqual(error.exception.cmd, ['git', 'diff', '--check', self.base, head])
                 self.assertIn(b'src/main.kt:1: trailing whitespace.', error.exception.output)
+
+    def integrate_upstream_with_whitespace(self, path: str) -> tuple[str, str]:
+        """Merge a new upstream commit that the base does not contain, as an integration PR does."""
+        branch = self.git('rev-parse', '--abbrev-ref', 'HEAD')
+        self.git('switch', '-q', '-c', 'upstream', self.base)
+        self.write(path, 'val upstream = 1  \n\n')
+        upstream = self.commit()
+        self.git('switch', '-q', branch)
+        self.git('merge', '-q', '--no-ff', '-m', 'merge upstream', 'upstream')
+        return upstream, self.git('rev-parse', 'HEAD')
+
+    def test_integration_pin_on_the_mirror_skips_upstream_whitespace(self) -> None:
+        upstream, head = self.integrate_upstream_with_whitespace('src/upstream.kt')
+        self.git('update-ref', 'refs/remotes/origin/master', upstream)
+        with patch('c1_scope.INTEGRATED_UPSTREAM', upstream):
+            self.assertEqual(plan(self.root, self.event(head), 'pull_request')[0], 'regression')
+
+    def test_integration_pin_on_the_mirror_still_checks_fork_paths(self) -> None:
+        upstream, _ = self.integrate_upstream_with_whitespace('src/upstream.kt')
+        self.git('update-ref', 'refs/remotes/origin/master', upstream)
+        self.write('src/fork.kt', 'val fork = 1  \n')
+        head = self.commit()
+        with patch('c1_scope.INTEGRATED_UPSTREAM', upstream):
+            with self.assertRaises(subprocess.CalledProcessError) as error:
+                plan(self.root, self.event(head), 'pull_request')
+        self.assertIn(b'src/fork.kt:1: trailing whitespace.', error.exception.output)
+        self.assertNotIn(b'src/upstream.kt', error.exception.output)
+
+    def test_integration_pin_missing_from_the_mirror_falls_back_to_full_diff(self) -> None:
+        upstream, head = self.integrate_upstream_with_whitespace('src/upstream.kt')
+        for mirror in (self.base, None):
+            with self.subTest(mirror=mirror):
+                if mirror is None:
+                    self.git('update-ref', '-d', 'refs/remotes/origin/master')
+                else:
+                    self.git('update-ref', 'refs/remotes/origin/master', mirror)
+                with patch('c1_scope.INTEGRATED_UPSTREAM', upstream):
+                    with self.assertRaises(subprocess.CalledProcessError) as error:
+                        plan(self.root, self.event(head), 'pull_request')
+                self.assertEqual(error.exception.cmd, ['git', 'diff', '--check', self.base, head])
+                self.assertIn(b'src/upstream.kt:1: trailing whitespace.', error.exception.output)
 
     def test_rename_destination_uses_its_own_upstream_path(self) -> None:
         old, new = 'src/fork.kt', 'src/upstream name.kt'
