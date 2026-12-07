@@ -31,8 +31,10 @@ passes only when the scope/static job succeeds and both jobs are skipped as expe
 its result explicitly says runtime regression was not applicable.
 
 For a classified diff, the whitespace check skips a path when its head blob and
-mode match the same path at the pinned integrated upstream commit. If C1 cannot
-verify that commit in the comparison base's history, it checks the full diff.
+mode match the same path at the pinned integrated upstream commit. C1 verifies
+that commit in the comparison base's history. An upstream integration PR brings
+the commit in itself: C1 then accepts it only when it is in both the PR head and
+the upstream mirror `origin/master`. Otherwise C1 checks the full diff.
 
 A push to `native-reader` skips runtime regression in a second mode, `merged`, only
 when the pushed commit is a merge whose tree is identical to its second parent (the
